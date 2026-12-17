@@ -43,6 +43,7 @@
 #include "bsd_fd.h"
 #include "commpage.h"
 #include "cpu_topo.h"
+#include "fsevents.h"
 #include "fileport.h"
 #include "lock.h"
 #include "hostlink.h"
@@ -2556,6 +2557,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
           int32_t rfd = pfd[0];
           memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
+          return Sys::ok();
+        }
+        case fsevents::kGetCurrentId: {  // FSEVENTS_GET_CURRENT_ID: the id of the descriptor's last event
+          // Nothing is ever written to ikernel's fsevents pipes, so the answer is the id a
+          // watcher that was given none holds, rather than ENOTTY the reader then has to live with.
+          const uint64_t id = 0;
+          if (int e = fsevents::answer(a[2], id, copy_out)) return Sys::fail(e);
           return Sys::ok();
         }
         case 0x8004667eu: {  // FIONBIO
