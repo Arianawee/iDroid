@@ -1210,6 +1210,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
+        // More than the entry gives, now or at most, is refused (tests/abi/memory_entry_prot).
+        // Chromium maps a read-only entry writable and CHECKs that this fails.
+        if ((cur | arg<int32_t>(rq, 44)) & 7 & ~memobj::entry_prot(idx)) {
+          n = r.simple(17 /*KERN_INVALID_RIGHT*/);
+          return 0;
+        }
+        idx = memobj::entry_index(idx);
         int kr = (target_task != ipc::current_task())
                      ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
                                                 arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
@@ -1225,7 +1232,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         if (!kr) {
           uint64_t idx = 0;
           if (ipc::kobject_of(mport, &idx) == Kobj::kMemEntry)
-            kr = memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags, 0, false, cur & 7);
+            kr = memobj::map_entry_remote(target_task, memobj::entry_index(idx), &addr, size, mask, flags,
+                                          0, false, cur & 7);
           else
             kr = KERN_INVALID_ARGUMENT;
           ipc::port_deallocate(mport);

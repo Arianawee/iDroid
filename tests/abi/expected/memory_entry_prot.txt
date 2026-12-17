@@ -1,0 +1,15 @@
+create rw: 0
+rw entry mapped rw: 0
+rw entry mapped for writing: 0
+ro from mapping: 0
+ro entry mapped rw: 17
+ro entry mapped r max rw: 17
+ro entry mapped r: 0
+ro mapping sees the write: 1
+ro view of rw parent: 0
+ro view mapped rw: 17
+rw view of ro parent: 2
+create r: 0
+r entry mapped rw: 17
+r entry mapped r: 0
+end: reached
