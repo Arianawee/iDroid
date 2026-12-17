@@ -1090,8 +1090,10 @@ void shed_under_pressure() {
     fclose(f);
   }
   const auto pressure = memory_pressure().sample(total_kb, avail_kb);
-  g->pressure.store(pressure);
-  if (pressure.incomplete) return;
+  if (pressure.incomplete) {
+    g->pressure.store(pressure);
+    return;
+  }
   const long pct = pressure.level;
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
