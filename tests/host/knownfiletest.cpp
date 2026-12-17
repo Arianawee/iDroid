@@ -15,7 +15,10 @@ static void protect_table(int prot) {
   const auto begin = reinterpret_cast<uintptr_t>(&g_known);
   const auto lo = (begin + page - 1) / page * page;
   const auto hi = (begin + sizeof g_known) / page * page;
-  assert(lo < hi);
+  if (lo >= hi) {
+    if (prot == PROT_READ) puts("knownfiletest: no complete host page; skipping mprotect check");
+    return;
+  }
   if (mprotect(reinterpret_cast<void*>(lo), hi - lo, prot)) std::abort();
 }
 
