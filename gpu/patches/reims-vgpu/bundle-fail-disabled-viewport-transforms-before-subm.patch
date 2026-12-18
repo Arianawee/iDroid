@@ -21,7 +21,7 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  3 files changed, 183 insertions(+), 8 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..30457ca3209402772a7e4aefac1b3247ec265283 100644
+index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff1ae60e8f 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -1779,6 +1779,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
@@ -141,9 +141,9 @@ index 0c4d7b17662cea34ef756c080a9acb4edf1decfd..30457ca3209402772a7e4aefac1b3247
 +	}
  }
  
- - (void)setViewport:(MTLViewport)viewport
+ // cameracaptured sends this SPI on iOS. Forward the reference value over the
 diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
-index 69123c8e77281035c07d91cce0a932535be59e27..1268f08b342285d8960871a8b994e18809862d14 100644
+index 735ade61e1a548e971b398a0e1b423dd4df9fcad..a2bdf243449df6fde609a16b09e8e052143f2f65 100644
 --- a/guest/bundle/tests/protocol_members.txt
 +++ b/guest/bundle/tests/protocol_members.txt
 @@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
@@ -156,7 +156,7 @@ index 69123c8e77281035c07d91cce0a932535be59e27..1268f08b342285d8960871a8b994e188
  useResidencySets:count: partial %x86-residency
  useResourceGroup:usage:stages: absent %spi-neither
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index ff863adbfdf84218ae271d15e187117780330aec..d31215a9fc149bec8aa78d4ab38a56f3b484fda4 100644
+index 15a7d03fa04495b90648e81a4d55bf9abea5a97a..72fdac872fc03a7369f27cf5a67148bde65b0fba 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -12239,8 +12239,6 @@ void test_command_graph()
@@ -166,9 +166,9 @@ index ff863adbfdf84218ae271d15e187117780330aec..d31215a9fc149bec8aa78d4ab38a56f3
 -	setTransform(renc, transform, NO);
 -	CHECK(RgfxUnsupportedWasLogged([renc class], transform));
  	setTransform(renc, transform, YES);
- 	[renc setViewport:(MTLViewport){ 0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0 }];
- 	{
-@@ -13372,6 +13370,144 @@ struct QueueFixture {
+ 	SEL alphaTest = NSSelectorFromString(@"setAlphaTestReferenceValue:");
+ 	CHECK([renc respondsToSelector:alphaTest]);
+@@ -13400,6 +13398,144 @@ struct QueueFixture {
  	}
  };
  
@@ -313,7 +313,7 @@ index ff863adbfdf84218ae271d15e187117780330aec..d31215a9fc149bec8aa78d4ab38a56f3
  // A command buffer's event ops go in its stream between its encoders, in order, each naming
  // its event and value, an event and a shared event alike; one naming an event no device of
  // ours made is not carried.
-@@ -25852,6 +25988,11 @@ void test_separate_depth_stencil_transfers()
+@@ -25880,6 +26016,11 @@ void test_separate_depth_stencil_transfers()
  int main(int argc, char **argv)
  {
  	g_self = argv[0];
@@ -325,7 +325,7 @@ index ff863adbfdf84218ae271d15e187117780330aec..d31215a9fc149bec8aa78d4ab38a56f3
  	if (argc == 3 && std::strcmp(argv[1], "--dies") == 0)
  		return dies_case(argv[2]);
  	if (argc == 2 && std::strcmp(argv[1], "--log-line") == 0) {
-@@ -25994,6 +26135,7 @@ int main(int argc, char **argv)
+@@ -26022,6 +26163,7 @@ int main(int argc, char **argv)
  		test_library_members_as_metal();
  		test_library_type_and_install_name();
  		test_command_graph();
