@@ -178,8 +178,10 @@ def listen(path, seconds):
     out += bytes(max(0, total - len(out)))
     if bits == 32:
         # IDAU32 is IEEE float. Keep listen's WAV output signed PCM16 for test-audio.sh.
+        # A non-finite sample (NaN, infinity) is written as silence.
         import array
-        pcm = array.array("h", (min(32767, max(-32768, round(x * 32768)))
+        import math
+        pcm = array.array("h", (min(32767, max(-32768, round(x * 32768))) if math.isfinite(x) else 0
                                 for x, in struct.iter_unpack("<f", out)))
         if sys.byteorder != "little":
             pcm.byteswap()
@@ -189,7 +191,8 @@ def listen(path, seconds):
         w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes(bytes(out))
-    print(f"{path}: {rate} Hz, {channels} channels, {bits} bits; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
+    heard_as = "Float32 input, PCM16 WAV" if bits == 32 else "PCM16"
+    print(f"{path}: {rate} Hz, {channels} channels, {heard_as}; {heard // frame / rate:.2f} s of sound in {seconds:g} s")
 
 
 def main(argv):
