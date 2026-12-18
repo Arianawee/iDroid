@@ -179,10 +179,10 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2
              (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
              (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 73cf70ef3a428867ededef46e33c7296b8029baa..393372e68cb31a1dbc307168317505c67aaca07e 100644
+index 2779185f71a391c918967093af505d4779ac20e7..f0ae829bf611126dd21866b8f7edbc8562271de7 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
