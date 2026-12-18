@@ -900,6 +900,9 @@ func jobCmd(args []string) (result error) {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
+		if err := refreshSoftPacga(*root, pacgaProbe); err != nil {
+			return err
+		}
 		if err := ensureMacGuestJobs(*root); err != nil {
 			return err
 		}
