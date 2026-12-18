@@ -9,6 +9,7 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/un.h>
@@ -272,6 +273,101 @@ int main() {
         "chown darwin:staff of a home with no record leaves none");
   if (hffd >= 0) close(hffd);
 
+  // A file keeps its owner when it moves, as on XNU, also where the default of its new place
+  // differs: out of the home and back, a root file into the home, a folder with what it holds,
+  // a swap, and a second name (rename_files and link in bsd_fs.cpp call keep_owner_across).
+  auto move = [](const char* from, const char* to) {
+    return darwin::keep_owner_across(from, to) == 0 && rename(from, to) == 0;
+  };
+  auto is = [&](const char* path, uint32_t uid, uint32_t gid) {
+    darwin::Owner w = owner_of(path, -1);
+    return w.uid == uid && w.gid == gid;
+  };
+  char ptmp[512], made[512], out[512], back[512];
+  snprintf(ptmp, sizeof ptmp, "%s/private", dir);
+  mkdir(ptmp, 0755);
+  snprintf(ptmp, sizeof ptmp, "%s/private/tmp", dir);
+  mkdir(ptmp, 01777);
+  snprintf(made, sizeof made, "%s/made", home);
+  snprintf(out, sizeof out, "%s/made", ptmp);
+  snprintf(back, sizeof back, "%s/back", home);
+  close(open(made, O_CREAT | O_RDWR, 0600));
+  check(darwin::set_owner(made, -1, 501, 20, false, true) == 0 && !recorded(made),
+        "a file darwin makes in the home records no owner");
+  check(move(made, out) && is(out, 501, 20), "moved out of the home to /private/tmp it stays darwin:staff");
+  check(move(out, back) && is(back, 501, 20), "moved back into the home it is still darwin:staff");
+  char renamed[512];
+  snprintf(renamed, sizeof renamed, "%s/renamed", home);
+  check(darwin::set_owner(back, -1, 501, 20, false) == 0 && !recorded(back) && move(back, renamed) &&
+            !recorded(renamed) && is(renamed, 501, 20),
+        "a rename inside the home records nothing");
+  unlink(renamed);
+
+  char rootfile[512], intohome[512];
+  snprintf(rootfile, sizeof rootfile, "%s/rootfile", ptmp);
+  snprintf(intohome, sizeof intohome, "%s/rootfile", home);
+  close(open(rootfile, O_CREAT | O_RDWR, 0600));
+  check(is(rootfile, 0, 0) && move(rootfile, intohome) && is(intohome, 0, 0),
+        "a root file moved into the home stays root:wheel");
+  unlink(intohome);
+
+  char folder[512], sub[512], inner[512], moved[512], moved_inner[512];
+  snprintf(folder, sizeof folder, "%s/Folder", home);
+  snprintf(sub, sizeof sub, "%s/Folder/Sub", home);
+  snprintf(inner, sizeof inner, "%s/Folder/Sub/inner", home);
+  snprintf(moved, sizeof moved, "%s/Folder", ptmp);
+  snprintf(moved_inner, sizeof moved_inner, "%s/Folder/Sub/inner", ptmp);
+  mkdir(folder, 0755);
+  mkdir(sub, 0755);
+  close(open(inner, O_CREAT | O_RDWR, 0600));
+  check(move(folder, moved) && is(moved, 501, 20) && is(moved_inner, 501, 20),
+        "a folder moved out of the home keeps darwin:staff, and so does what it holds");
+  unlink(moved_inner);
+  snprintf(sub, sizeof sub, "%s/Folder/Sub", ptmp);
+  rmdir(sub);
+  rmdir(moved);
+
+  // Not a home itself, but what is in a folder named Users is a user's: moving the folder
+  // changes the default of its contents, not its own.
+  char fake[512], fake_in[512], other[512], other_in[512];
+  snprintf(fake, sizeof fake, "%s/Users", ptmp);
+  snprintf(fake_in, sizeof fake_in, "%s/Users/a", ptmp);
+  snprintf(other, sizeof other, "%s/Other", ptmp);
+  snprintf(other_in, sizeof other_in, "%s/Other/a", ptmp);
+  mkdir(fake, 0755);
+  close(open(fake_in, O_CREAT | O_RDWR, 0600));
+  check(is(fake, 0, 0) && is(fake_in, 501, 20) && move(fake, other) && is(other, 0, 0) &&
+            is(other_in, 501, 20),
+        "moving a folder whose contents' default changes keeps their owner");
+  unlink(other_in);
+  rmdir(other);
+
+  char swap_a[512], swap_b[512];
+  snprintf(swap_a, sizeof swap_a, "%s/swap", home);
+  snprintf(swap_b, sizeof swap_b, "%s/swap", ptmp);
+  close(open(swap_a, O_CREAT | O_RDWR, 0600));
+  close(open(swap_b, O_CREAT | O_RDWR, 0600));
+  check(darwin::keep_owner_across(swap_a, swap_b) == 0 && darwin::keep_owner_across(swap_b, swap_a) == 0 &&
+            syscall(SYS_renameat2, AT_FDCWD, swap_a, AT_FDCWD, swap_b, 2 /*RENAME_EXCHANGE*/) == 0 &&
+            is(swap_b, 501, 20) && is(swap_a, 0, 0),
+        "swapped across the home boundary, each keeps its owner");
+  unlink(swap_a);
+  unlink(swap_b);
+
+  char linked[512], second[512];
+  snprintf(linked, sizeof linked, "%s/linked", home);
+  snprintf(second, sizeof second, "%s/linked", ptmp);
+  close(open(linked, O_CREAT | O_RDWR, 0600));
+  check(darwin::keep_owner_across(linked, second) == 0 && recorded(linked) && is(linked, 501, 20),
+        "a home file about to get a name outside the home records its owner");
+  if (link(linked, second) == 0) check(is(second, 501, 20), "a hard link outside the home reports darwin:staff too");
+  else printf("skip hard link: %s\n", strerror(errno));
+  unlink(second);
+  unlink(linked);
+  rmdir(ptmp);
+  snprintf(ptmp, sizeof ptmp, "%s/private", dir);
+  rmdir(ptmp);
+
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
 
@@ -298,6 +394,15 @@ int main() {
         "iOS 501:20 is recorded and read back");
   o = owner_of(doc_in_home, -1);
   check(o.uid == 501 && o.gid == 501, "a /Users file outside a Mac guest keeps 501:501");
+  char mobile_made[512], mobile_out[512];
+  snprintf(mobile_made, sizeof mobile_made, "%s/private/var/mobile/made", dir);
+  snprintf(mobile_out, sizeof mobile_out, "%s/private/var/made", dir);
+  close(open(mobile_made, O_CREAT | O_RDWR, 0600));
+  check(darwin::set_owner(mobile_made, -1, 501, 501, false, true) == 0 && !recorded(mobile_made) &&
+            move(mobile_made, mobile_out) && is(mobile_out, 501, 501) && move(mobile_out, mobile_made) &&
+            is(mobile_made, 501, 501),
+        "iOS mobile's file moved out of its home and back stays mobile:mobile");
+  unlink(mobile_made);
   unlink(mobile_file);
   rmdir(mobile);
   snprintf(mobile, sizeof mobile, "%s/private/var", dir);
