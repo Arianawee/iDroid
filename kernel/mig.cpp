@@ -1033,18 +1033,21 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                            rq.id == gen::MIG_task_set_exception_ports ||
                            rq.id == gen::MIG_task_swap_exception_ports;
       if (is_get) {
-        if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 4) {
+        if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4) {
           n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
           return 0;
         }
       } else {
-        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.nports != 1 || rq.data_size != 12) {
+        uint32_t dcnt = 0;
+        if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 60 || dcnt != 1 || rq.nports != 1 ||
+            rq.data_size != 12) {
           n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
           return 0;
         }
       }
       if (is_host) {
-        if (kind != Kobj::kHost && kind != Kobj::kHostPriv) {
+        if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred().euid != 0) {
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
@@ -1062,14 +1065,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       const uint64_t tid = is_host ? 0 : (is_task ? rq.kobj_data : rq.remote);
       const uint32_t mask = arg<uint32_t>(rq, 0);
       if (!is_get && !is_swap) {
-        n = r.simple(ipc::exception_ports_set(target, tid, mask, rq.ports[0], arg<int32_t>(rq, 4),
-                                              arg<int32_t>(rq, 8)));
+        n = r.simple(ipc::exception_ports_set(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                              arg<int32_t>(rq, 4), arg<int32_t>(rq, 8)));
         return 0;
       }
       ipc::ExceptionPorts ep{};
-      int kr = is_get ? ipc::exception_ports_get(target, tid, mask, &ep)
-                      : ipc::exception_ports_swap(target, tid, mask, rq.ports[0], arg<int32_t>(rq, 4),
-                                                  arg<int32_t>(rq, 8), &ep);
+      int kr = is_get ? ipc::exception_ports_get(target, tid, rq.kobj_pid, mask, &ep)
+                      : ipc::exception_ports_swap(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                                  arg<int32_t>(rq, 4), arg<int32_t>(rq, 8), &ep);
       if (kr) {
         n = r.simple(kr);
         return 0;

@@ -72,10 +72,11 @@ struct ExceptionPorts {
   int32_t flavors[kMaxExceptionPorts];
 };
 enum class ExcTarget : uint8_t { kHost, kTask, kThread };
-int exception_ports_get(ExcTarget target, uint64_t target_id, uint32_t mask, ExceptionPorts* out);
-int exception_ports_set(ExcTarget target, uint64_t target_id, uint32_t mask,
+int exception_ports_get(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        ExceptionPorts* out);
+int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                         uint32_t new_port_name, int32_t behavior, int32_t flavor);
-int exception_ports_swap(ExcTarget target, uint64_t target_id, uint32_t mask,
+int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
 

@@ -195,7 +195,20 @@ struct Entry {
 constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
 constexpr int kRing = 1024;
-constexpr uint32_t kExcSlots = kMaxExceptionPorts;
+// XNU osfmk/mach/arm/exception.h (EXC_TYPES_COUNT = 14) and exception_types.h (EXC_MASK_VALID).
+constexpr uint32_t kExcTypesCount = 14;
+constexpr uint32_t kExcSlots = kExcTypesCount;
+constexpr uint32_t kValidExcMask = ((1u << kExcTypesCount) - 1u) & ~1u;
+constexpr uint32_t kExcBehDefault = 1;
+constexpr uint32_t kExcBehState = 2;
+constexpr uint32_t kExcBehStateIdentity = 3;
+constexpr uint32_t kExcBehIdentityProtected = 4;
+constexpr uint32_t kExcBehStateIdentityProtected = 5;
+constexpr uint32_t kMachExcBacktracePreferred = 0x20000000u;
+constexpr uint32_t kMachExcErrors = 0x40000000u;
+constexpr uint32_t kMachExcCodes = 0x80000000u;
+constexpr uint32_t kMachExcMask =
+    kMachExcCodes | kMachExcErrors | kMachExcBacktracePreferred;
 
 struct ExcAction {
   uint64_t port_key;
@@ -2398,7 +2411,29 @@ int registered_set(int t, int which, uint32_t name) {
 
 namespace {
 
-int resolve_exc_table(ExcTarget target, uint64_t target_id, bool create_for_thread, ExcAction** out_table) {
+bool valid_exc_mask(uint32_t mask) { return (mask & ~kValidExcMask) == 0; }
+
+bool valid_exc_behavior(int32_t behavior) {
+  const uint32_t b = static_cast<uint32_t>(behavior);
+  const uint32_t base = b & ~kMachExcMask;
+  switch (base) {
+    case kExcBehDefault:
+    case kExcBehState:
+    case kExcBehStateIdentity:
+    case kExcBehIdentityProtected:
+    case kExcBehStateIdentityProtected:
+      break;
+    default:
+      return false;
+  }
+  if ((base == kExcBehIdentityProtected || (b & kMachExcBacktracePreferred)) &&
+      !(b & kMachExcCodes))
+    return false;
+  return true;
+}
+
+int resolve_exc_table(ExcTarget target, uint64_t target_id, int32_t expected_pid,
+                      bool create_for_thread, ExcAction** out_table) {
   *out_table = nullptr;
   switch (target) {
     case ExcTarget::kHost:
@@ -2406,7 +2441,8 @@ int resolve_exc_table(ExcTarget target, uint64_t target_id, bool create_for_thre
       return 0;
     case ExcTarget::kTask: {
       int t = static_cast<int>(target_id);
-      if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return 16;  // KERN_INVALID_TASK
+      if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || g->tasks[t].pid != expected_pid)
+        return 16;  // KERN_INVALID_TASK
       *out_table = g->tasks[t].exc;
       return 0;
     }
@@ -2428,11 +2464,10 @@ int validate_exc_set(uint32_t mask, uint32_t new_port_name, int32_t behavior,
                      uint32_t* new_id_out, uint64_t* new_key_out) {
   *new_id_out = 0;
   *new_key_out = 0;
-  if (mask & 1u) return 4;  // KERN_INVALID_ARGUMENT (bit 0 is unused on XNU)
+  if (!valid_exc_mask(mask)) return 4;  // KERN_INVALID_ARGUMENT
   if (!new_port_name) return 0;
   if (new_port_name == kDead) return 17;  // KERN_INVALID_RIGHT
-  const uint32_t base = static_cast<uint32_t>(behavior) & 0x0FFFFFFFu;
-  if (base < 1 || base > 4) return 4;  // EXCEPTION_DEFAULT..EXCEPTION_IDENTITY_PROTECTED
+  if (!valid_exc_behavior(behavior)) return 4;  // KERN_INVALID_ARGUMENT
   Entry* ne = entry(new_port_name);
   if (!ne || ne->dead_urefs || ne->port == kDead || (!ne->send_urefs && !ne->recv) ||
       !port_alive(ne->port, ne->port_gen))
@@ -2492,30 +2527,31 @@ void apply_exc(ExcAction* table, uint32_t mask, uint32_t new_id, uint64_t new_ke
 
 }  // namespace
 
-int exception_ports_get(ExcTarget target, uint64_t target_id, uint32_t mask, ExceptionPorts* out) {
+int exception_ports_get(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
+                        ExceptionPorts* out) {
   if (!out) return 4;
   *out = {};
-  if (mask & 1u) return 4;
+  if (!valid_exc_mask(mask)) return 4;
   IpcHold h;
   ExcAction* table = nullptr;
-  if (int kr = resolve_exc_table(target, target_id, false, &table)) return kr;
+  if (int kr = resolve_exc_table(target, target_id, expected_pid, false, &table)) return kr;
   collect_exc(table, mask, out);
   return 0;
 }
 
-int exception_ports_set(ExcTarget target, uint64_t target_id, uint32_t mask,
+int exception_ports_set(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                         uint32_t new_port_name, int32_t behavior, int32_t flavor) {
   IpcHold h;
   uint32_t new_id = 0;
   uint64_t new_key = 0;
   if (int kr = validate_exc_set(mask, new_port_name, behavior, &new_id, &new_key)) return kr;
   ExcAction* table = nullptr;
-  if (int kr = resolve_exc_table(target, target_id, new_id != 0, &table)) return kr;
+  if (int kr = resolve_exc_table(target, target_id, expected_pid, new_id != 0, &table)) return kr;
   apply_exc(table, mask, new_id, new_key, behavior, flavor);
   return 0;
 }
 
-int exception_ports_swap(ExcTarget target, uint64_t target_id, uint32_t mask,
+int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_pid, uint32_t mask,
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out) {
   if (!out) return 4;
@@ -2525,7 +2561,7 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, uint32_t mask,
   uint64_t new_key = 0;
   if (int kr = validate_exc_set(mask, new_port_name, behavior, &new_id, &new_key)) return kr;
   ExcAction* table = nullptr;
-  if (int kr = resolve_exc_table(target, target_id, new_id != 0, &table)) return kr;
+  if (int kr = resolve_exc_table(target, target_id, expected_pid, new_id != 0, &table)) return kr;
   collect_exc(table, mask, out);
   apply_exc(table, mask, new_id, new_key, behavior, flavor);
   return 0;
