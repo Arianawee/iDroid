@@ -199,10 +199,10 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..6b5cb485155dc2bf7b3f757591789a6a
 +    });
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 76d1bd90395f7b2776458b390824999a3c594481..402c36dacaa0f38cd2ebadc4aacb8fbe0ca40991 100644
+index d1fe2954430b00147ea15a90d750447b58d29eca..6fbfceaac06ea1ffb467f58422ef86fb6466733a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -521,6 +521,7 @@ labels! {
+@@ -522,6 +522,7 @@ labels! {
      FramebuffersKept = "framebuffers_kept",
      FramebuffersPastBound = "framebuffers_past_bound",
      FreeWindowGiveBacks = "free_window_give_backs",
