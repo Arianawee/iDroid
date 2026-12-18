@@ -6,6 +6,7 @@
 // fails with KERN_INVALID_RIGHT; every Electron app ends at launch if it does not.
 #include "abi.h"
 #include <TargetConditionals.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,7 +45,10 @@ static void access_of(const char* key, mach_port_t entry, vm_prot_t cur, vm_prot
     REC(key, "kr=%d", kr);
     return;
   }
-  int faulted[2];
+  // What each child did: "ok" (it read or wrote and exited), "faults" (a signal ended it),
+  // or, where no child ran or none could be waited for, "no child", so that a probe that
+  // never ran cannot pass for access (as abi_child in abi.h records it).
+  char outcome[2][16];
   for (int write = 0; write < 2; write++) {
     fflush(stdout);
     pid_t pid = fork();
@@ -54,10 +58,17 @@ static void access_of(const char* key, mach_port_t entry, vm_prot_t cur, vm_prot
       _exit(0);
     }
     int st = 0;
-    waitpid(pid, &st, 0);
-    faulted[write] = WIFSIGNALED(st);
+    pid_t w = -1;
+    if (pid > 0) {
+      do w = waitpid(pid, &st, 0);
+      while (w < 0 && errno == EINTR);
+    }
+    if (pid < 0 || w != pid) snprintf(outcome[write], sizeof outcome[write], "no child");
+    else if (WIFSIGNALED(st)) snprintf(outcome[write], sizeof outcome[write], "faults");
+    else if (WIFEXITED(st) && WEXITSTATUS(st) == 0) snprintf(outcome[write], sizeof outcome[write], "ok");
+    else snprintf(outcome[write], sizeof outcome[write], "exit %d", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   }
-  REC(key, "kr=0 read %s write %s", faulted[0] ? "faults" : "ok", faulted[1] ? "faults" : "ok");
+  REC(key, "kr=0 read %s write %s", outcome[0], outcome[1]);
   mach_vm_deallocate(mach_task_self(), at, 0x4000);
 }
 
