@@ -1764,10 +1764,13 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
-  const int prot = static_cast<int>(permission & 7);
+  int prot = static_cast<int>(permission & 7);
   if (parent) {
     uint64_t pdata = 0;
     if (ipc::kobject_of(parent, &pdata) != mig::Kobj::kMemEntry) return 4;
+    // VM_PROT_IS_MASK: as much of what is asked as the parent gives (XNU's
+    // mach_make_memory_entry); otherwise more than the parent gives is refused.
+    if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= entry_prot(pdata);
     if (prot & ~entry_prot(pdata)) return 2;  // KERN_PROTECTION_FAILURE
     int idx = new_view(static_cast<int>(entry_index(pdata)), vm::round_down(offset), len, /*imm_filter=*/-1);
     if (idx < 0) return 4;

@@ -9,6 +9,12 @@ ro mapping sees the write: 1
 ro view of rw parent: 0
 ro view mapped rw: 17
 rw view of ro parent: 2
+ro entry mapped r max rw masked: 0
+ro entry mapped rw masked: 0
+ro entry mapped rw masked max only: 17
+masked rw view of ro parent: 0
+masked view mapped rw: 17
+masked view mapped r: 0
 create r: 0
 r entry mapped rw: 17
 r entry mapped r: 0

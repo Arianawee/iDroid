@@ -1211,17 +1211,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           return 0;
         }
         // More than the entry gives, now or at most, is refused (tests/abi/memory_entry_prot).
-        // Chromium maps a read-only entry writable and CHECKs that this fails.
-        if ((cur | arg<int32_t>(rq, 44)) & 7 & ~memobj::entry_prot(idx)) {
+        // Chromium maps a read-only entry writable and CHECKs that this fails. Either
+        // protection marked VM_PROT_IS_MASK is first cut down to what the entry gives, as
+        // XNU's vm_map_enter_mem_object does, and the current one is mapped as cut.
+        const int given = memobj::entry_prot(idx);
+        const int32_t max = arg<int32_t>(rq, 44);
+        const int want_cur = (cur & 7) & ((cur & 0x40 /*VM_PROT_IS_MASK*/) ? given : 7);
+        const int want_max = (max & 7) & ((max & 0x40 /*VM_PROT_IS_MASK*/) ? given : 7);
+        if ((want_cur | want_max) & ~given) {
           n = r.simple(17 /*KERN_INVALID_RIGHT*/);
           return 0;
         }
         idx = memobj::entry_index(idx);
         int kr = (target_task != ipc::current_task())
                      ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
-                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
+                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, want_cur)
                      : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
-                                         arg<int32_t>(rq, 36) != 0, cur & 7);
+                                         arg<int32_t>(rq, 36) != 0, want_cur);
         n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
         return 0;
       }
