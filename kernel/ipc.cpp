@@ -188,15 +188,16 @@ struct Entry {
   bool used;
   bool recv;
   bool pset;
+  uint8_t dn_sp;       // 0: dead-name only, 1: unarmed SEND_POSSIBLE (sync=0), 2: armed SEND_POSSIBLE
   uint32_t port;
   uint32_t port_gen;
   uint32_t send_urefs;
   uint32_t sonce;
   uint32_t dead_urefs;
   NotifyRef dn_notify;
-  bool dn_sp;          // dn_notify is a pending sync MACH_NOTIFY_SEND_POSSIBLE request
   uint32_t was_port;   // a dead name: the port it named (diagnostics)
 };
+static_assert(sizeof(Entry) == 36);
 
 constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
@@ -611,15 +612,15 @@ void so_dn_remove(Port& p, int t, uint32_t idx) {
 
 void detach_dn_notify(int t, uint32_t idx, Entry& e) {
   if (!e.dn_notify) {
-    e.dn_sp = false;
+    e.dn_sp = 0;
     return;
   }
   if (e.port && e.port != kDead && port_alive(e.port, e.port_gen)) {
     Port& p = g->ports[e.port];
-    if (e.dn_sp && p.sp_armed) --p.sp_armed;
+    if (e.dn_sp == 2 && p.sp_armed) --p.sp_armed;
     if (rev(t)[e.port] != idx) so_dn_remove(p, t, idx);
   }
-  e.dn_sp = false;
+  e.dn_sp = 0;
   e.dn_notify = {};
 }
 
@@ -713,7 +714,7 @@ void deliver_send_possible(uint32_t id) {
   auto fire_entry = [&](uint32_t t, uint32_t idx) {
     if (!g->tasks[t].used) return;
     Entry& e = names(t)[idx];
-    if (!e.used || e.port != id || e.port_gen != p.gen || !e.dn_sp) return;
+    if (!e.used || e.port != id || e.port_gen != p.gen || e.dn_sp != 2) return;
     NotifyRef dn = e.dn_notify;
     detach_dn_notify(static_cast<int>(t), idx, e);
     if (notify_alive(dn)) notify(dn, 66 /*MACH_NOTIFY_SEND_POSSIBLE*/, name_of(idx));
@@ -1155,7 +1156,7 @@ void kill_port(uint32_t id, bool wake_self) {
     e.was_port = id;
     e.port = kDead;
     e.port_gen = 0;
-    e.dn_sp = false;
+    e.dn_sp = 0;
     if (clear_reverse) rev(t)[id] = 0;
     if (e.dn_notify) {
       NotifyRef dn = e.dn_notify;
@@ -1415,6 +1416,50 @@ struct DeallocList {
 
 enum class Sender { kTask, kKernel };
 
+struct WireDesc { uint8_t bytes[16]; };
+
+uint64_t scan_msg_descriptors(const uint8_t* buf, uint32_t size, uint32_t bits,
+                              uint32_t* count_out, WireDesc* small, std::vector<WireDesc>* extra,
+                              const uint8_t** after_out) {
+  if (size < 24) return MACH_SEND_MSG_TOO_SMALL;
+  if (!(bits & 0x80000000u)) {
+    if (count_out) *count_out = 0;
+    if (after_out) *after_out = buf + 24;
+    return MACH_MSG_SUCCESS;
+  }
+  if (size < 28) return MACH_SEND_MSG_TOO_SMALL;
+  const uint8_t* p = buf + 24;
+  const uint8_t* end = buf + size;
+  uint32_t count = 0;
+  memcpy(&count, p, 4);
+  p += 4;
+  if (count > (size - 28) / 12) return MACH_SEND_MSG_TOO_SMALL;
+  uint64_t ports = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (end - p < 12) return MACH_SEND_MSG_TOO_SMALL;
+    uint8_t local_q[16];
+    uint8_t* q = (small && extra) ? (i < 4 ? small[i].bytes : extra->emplace_back().bytes) : local_q;
+    memcpy(q, p, 12);
+    const uint8_t type = q[11];
+    if (type > 4) return MACH_SEND_INVALID_TYPE;
+    if (end - p < static_cast<ptrdiff_t>(desc_size(type))) return MACH_SEND_MSG_TOO_SMALL;
+    if (type != 0) memcpy(q + 12, p + 12, 4);
+    if (type >= 1 && type <= 3 && q[9] > 1) return MACH_SEND_INVALID_TYPE;  // physical (0) or virtual (1)
+    if (type == 0 || type == 4) {
+      ++ports;
+    } else if (type == 2) {
+      uint32_t cnt = 0;
+      memcpy(&cnt, q + 12, 4);
+      ports += cnt;
+    }
+    if (ports > kMaxMsgPorts) return MACH_SEND_TOO_LARGE;
+    p += desc_size(type);
+  }
+  if (count_out) *count_out = count;
+  if (after_out) *after_out = p;
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Sender sender, Msg** out, DeallocList* deallocs = nullptr) {
   Msg* m = shm::make<Msg>();
@@ -1448,59 +1493,15 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   if (bits & 0x80000000u) {
     // The descriptor count and every descriptor are checked against the bytes actually sent
     // before any of them is read for its contents or any right is taken.
-    if (size < 28) {
-      destroy_msg(m);
-      return MACH_SEND_MSG_TOO_SMALL;
-    }
-    uint32_t count;
-    memcpy(&count, p, 4);
-    p += 4;
-    if (count > (size - 28) / 12) {
-      destroy_msg(m);
-      return MACH_SEND_MSG_TOO_SMALL;
-    }
     // The IPC lock does not protect the sender's bytes. Use the same snapshot
     // for both passes, without copying a potentially large inline body.
     // Grow only as far as validation reaches, even for a huge declared count.
-    struct WireDesc { uint8_t bytes[16]; };
+    uint32_t count = 0;
     WireDesc small[4];
     std::vector<WireDesc> extra;
-    {
-      uint64_t ports = 0;
-      for (uint32_t i = 0; i < count; ++i) {
-        if (end - p < 12) {
-          destroy_msg(m);
-          return MACH_SEND_MSG_TOO_SMALL;
-        }
-        uint8_t* q = i < 4 ? small[i].bytes : extra.emplace_back().bytes;
-        memcpy(q, p, 12);
-        const uint8_t type = q[11];
-        if (type > 4) {
-          destroy_msg(m);
-          return MACH_SEND_INVALID_TYPE;
-        }
-        if (end - p < static_cast<ptrdiff_t>(desc_size(type))) {
-          destroy_msg(m);
-          return MACH_SEND_MSG_TOO_SMALL;
-        }
-        if (type != 0) memcpy(q + 12, p + 12, 4);
-        if (type >= 1 && type <= 3 && q[9] > 1) {  // physical (0) or virtual (1)
-          destroy_msg(m);
-          return MACH_SEND_INVALID_TYPE;
-        }
-        if (type == 0 || type == 4) {
-          ++ports;
-        } else if (type == 2) {
-          uint32_t cnt;
-          memcpy(&cnt, q + 12, 4);
-          ports += cnt;
-        }
-        if (ports > kMaxMsgPorts) {
-          destroy_msg(m);
-          return MACH_SEND_TOO_LARGE;
-        }
-        p += desc_size(type);
-      }
+    if (uint64_t err = scan_msg_descriptors(buf, size, bits, &count, small, &extra, &p)) {
+      destroy_msg(m);
+      return err;
     }
     m->descs = shm::make<Desc>(count ? count : 1);
     for (uint32_t i = 0; i < count; ++i) {
@@ -3494,9 +3495,9 @@ int port_request_notification_in(int t, uint32_t name, int32_t msgid, uint32_t s
             notify(nref, 66, name);  // fires at once when queue already has capacity
           } else {
             e->dn_notify = nref;
-            if (msgid == 66 && sync) {
-              e->dn_sp = true;
-              ++destp.sp_armed;
+            if (msgid == 66) {
+              e->dn_sp = sync ? 2 : 1;
+              if (sync) ++destp.sp_armed;
             }
             if (rev(t)[e->port] != idx) so_dn_add(destp, t, idx);
           }
@@ -3743,35 +3744,27 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   return MACH_MSG_SUCCESS;
 }
 
-uint64_t validate_msg_structure(const uint8_t* buf, uint32_t size, uint32_t bits) {
-  if (size < 24) return MACH_SEND_MSG_TOO_SMALL;
-  if (!(bits & 0x80000000u)) return MACH_MSG_SUCCESS;
-  if (size < 28) return MACH_SEND_MSG_TOO_SMALL;
-  const uint8_t* p = buf + 24;
-  const uint8_t* end = buf + size;
-  uint32_t count = 0;
-  memcpy(&count, p, 4);
-  p += 4;
-  if (count > (size - 28) / 12) return MACH_SEND_MSG_TOO_SMALL;
-  uint64_t ports = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    if (end - p < 12) return MACH_SEND_MSG_TOO_SMALL;
-    const uint8_t type = p[11];
-    if (type > 4) return MACH_SEND_INVALID_TYPE;
-    if (end - p < static_cast<ptrdiff_t>(desc_size(type))) return MACH_SEND_MSG_TOO_SMALL;
-    if (type >= 1 && type <= 3 && p[9] > 1) return MACH_SEND_INVALID_TYPE;
-    if (type == 0 || type == 4) {
-      ++ports;
-    } else if (type == 2) {
-      uint32_t cnt = 0;
-      memcpy(&cnt, p + 12, 4);
-      ports += cnt;
-    }
-    if (ports > kMaxMsgPorts) return MACH_SEND_TOO_LARGE;
-    p += desc_size(type);
-  }
-  return MACH_MSG_SUCCESS;
+namespace {
+
+int64_t remaining_ns(const timespec& deadline) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
 }
+
+void arm_send_possible_on_timeout(int t, Entry* re, Port& p, uint32_t name) {
+  if (!re || !re->dn_notify || re->dn_sp != 1) return;
+  if (p.count < p.qlimit) {
+    NotifyRef dn = re->dn_notify;
+    detach_dn_notify(t, index_of(name), *re);
+    if (notify_alive(dn)) notify(dn, 66 /*MACH_NOTIFY_SEND_POSSIBLE*/, name);
+    return;
+  }
+  re->dn_sp = 2;
+  ++p.sp_armed;
+}
+
+}  // namespace
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
@@ -3780,6 +3773,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
     uint32_t remote_disp = a.bits & 0x1F;
     const bool has_send_timeout = (a.options & 0x10 /*MACH_SEND_TIMEOUT*/) != 0;
+    const bool send_notify = (a.options & 0x80 /*MACH_SEND_NOTIFY*/) != 0;
     const bool send_nonblock = has_send_timeout && a.timeout_ms == 0;
     struct timespec send_deadline{};
     if (has_send_timeout && a.timeout_ms > 0) {
@@ -3811,6 +3805,13 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                                    re->port_gen == waited_gen && port_alive(waited_port, waited_gen) &&
                                    (remote_disp == 20 ? re->recv : re->send_urefs > 0);
           if (!same_target) return MACH_SEND_INVALID_DEST;
+          if (thread_ending() || (c.th && guest_signal_has_pending(c.th))) {
+            return MACH_SEND_INTERRUPTED;
+          }
+          if (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0) {
+            if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[waited_port], a.remote);
+            return MACH_SEND_TIMED_OUT;
+          }
         }
         if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
           kind = g->ports[re->port].kobj;
@@ -3826,23 +3827,20 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               re && !re->dead_urefs && re->port != kDead &&
               (remote_disp == 20 ? re->recv : re->send_urefs > 0) &&
               port_alive(re->port, re->port_gen);
-          if (send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal) {
-            if (uint64_t err = validate_msg_structure(buf, a.send_size, a.bits)) return err;
-            if (g->ports[re->port].count >= g->ports[re->port].qlimit) {
-              if (send_nonblock) return MACH_SEND_TIMED_OUT;
-              if (has_send_timeout && a.timeout_ms > 0) {
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t rem = (send_deadline.tv_sec - now.tv_sec) * 1000000000ll +
-                              (send_deadline.tv_nsec - now.tv_nsec);
-                if (rem <= 0) return MACH_SEND_TIMED_OUT;
-              }
-              waited_port = re->port;
-              waited_gen = re->port_gen;
-              waitp = &g->ports[re->port];
-              sseq = waitp->send_seq.load(std::memory_order_relaxed);
-              waitp->send_waiters.fetch_add(1, std::memory_order_relaxed);
+          if (send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
+              g->ports[re->port].count >= g->ports[re->port].qlimit) {
+            if (uint64_t err = scan_msg_descriptors(buf, a.send_size, a.bits, nullptr, nullptr, nullptr, nullptr)) {
+              return err;
             }
+            if (send_nonblock || (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0)) {
+              if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[re->port], a.remote);
+              return MACH_SEND_TIMED_OUT;
+            }
+            waited_port = re->port;
+            waited_gen = re->port_gen;
+            waitp = &g->ports[re->port];
+            sseq = waitp->send_seq.load(std::memory_order_acquire);
+            waitp->send_waiters.fetch_add(1, std::memory_order_relaxed);
           }
           if (!waitp) {
             uint32_t dest_id;
@@ -3869,25 +3867,49 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         }
       }
       if (waitp) {
-        if (thread_ending()) {
-          waitp->send_waiters.fetch_sub(1, std::memory_order_relaxed);
-          return MACH_SEND_INTERRUPTED;
-        }
-        int64_t left_ns = -1;
-        if (has_send_timeout && a.timeout_ms > 0) {
-          struct timespec now;
-          clock_gettime(CLOCK_MONOTONIC, &now);
-          left_ns = (send_deadline.tv_sec - now.tv_sec) * 1000000000ll + (send_deadline.tv_nsec - now.tv_nsec);
-          if (left_ns <= 0) {
-            waitp->send_waiters.fetch_sub(1, std::memory_order_relaxed);
-            return MACH_SEND_TIMED_OUT;
+        enum class WaitOutcome { kRetry, kInterrupted, kTimedOut };
+        WaitOutcome outcome = WaitOutcome::kRetry;
+        {
+          ThreadHost* th = c.th;
+          struct WaitGuard {
+            Port* p;
+            ThreadHost* th;
+            ~WaitGuard() {
+              if (th) __atomic_store_n(&th->location_wait, nullptr, __ATOMIC_RELEASE);
+              p->send_waiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+          } guard{waitp, th};
+          if (th) __atomic_store_n(&th->location_wait, &waitp->send_seq, __ATOMIC_RELEASE);
+          // Re-check pending unmasked guest signals and termination after publishing location_wait.
+          if (thread_ending() || (th && guest_signal_has_pending(th))) {
+            outcome = WaitOutcome::kInterrupted;
+          } else {
+            int64_t left_ns = -1;
+            if (has_send_timeout && a.timeout_ms > 0) {
+              left_ns = remaining_ns(send_deadline);
+              if (left_ns <= 0) outcome = WaitOutcome::kTimedOut;
+            }
+            if (outcome == WaitOutcome::kRetry) {
+              bool interrupted = false;
+              bool woke = shm::wait(&waitp->send_seq, sseq, left_ns, &interrupted);
+              if (thread_ending() || interrupted || (th && guest_signal_has_pending(th)))
+                outcome = WaitOutcome::kInterrupted;
+              else if (!woke)
+                outcome = WaitOutcome::kTimedOut;
+            }
           }
         }
-        bool interrupted = false;
-        bool woke = shm::wait(&waitp->send_seq, sseq, left_ns, &interrupted);
-        waitp->send_waiters.fetch_sub(1, std::memory_order_relaxed);
-        if (thread_ending() || interrupted) return MACH_SEND_INTERRUPTED;
-        if (!woke) return MACH_SEND_TIMED_OUT;
+        if (outcome == WaitOutcome::kInterrupted) return MACH_SEND_INTERRUPTED;
+        if (outcome == WaitOutcome::kTimedOut) {
+          if (send_notify) {
+            IpcHold h;
+            Entry* re = entry(a.remote);
+            if (re && !re->dead_urefs && re->port == waited_port && re->port_gen == waited_gen &&
+                port_alive(waited_port, waited_gen))
+              arm_send_possible_on_timeout(g_task, re, g->ports[waited_port], a.remote);
+          }
+          return MACH_SEND_TIMED_OUT;
+        }
         continue;
       }
       deallocs.run();
