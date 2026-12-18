@@ -1415,12 +1415,12 @@ var pacgaImages = []string{
 const softPacgaVersion = "1\n"
 
 func refreshSoftPacga(root string, cores func() []coreCode) error {
-	if isMac(root) {
-		return nil
-	}
 	dir := ""
-	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-		"System/Library/Caches/com.apple.dyld"} {
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld",
+	} {
 		d := filepath.Join(root, rel)
 		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
 			dir = d

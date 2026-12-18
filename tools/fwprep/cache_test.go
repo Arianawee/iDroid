@@ -1006,3 +1006,48 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+func TestRefreshSoftPacgaMacOS(t *testing.T) {
+	const pacgaInsn, udfInsn = 0x9AC23020, 0x8820
+	differ := func() []coreCode { return []coreCode{{0, 1 << 32, false}, {1, 2 << 32, false}} }
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "System/Library/CoreServices/Finder.app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, m := pauthImage(pacgaImages[0])
+	copy(b, "dyld_v1  arm64e")
+	binary.LittleEndian.PutUint32(b[0x10:], 0x100)
+	binary.LittleEndian.PutUint32(b[0x14:], 1)
+	binary.LittleEndian.PutUint32(b[0x18:], 0x200)
+	binary.LittleEndian.PutUint32(b[0x1c:], 1)
+	binary.LittleEndian.PutUint64(b[0x100:], m.addr)
+	binary.LittleEndian.PutUint64(b[0x108:], m.size)
+	binary.LittleEndian.PutUint64(b[0x110:], m.foff)
+	binary.LittleEndian.PutUint32(b[0x11c:], m.initp)
+	binary.LittleEndian.PutUint64(b[0x200:], m.addr)
+	binary.LittleEndian.PutUint32(b[0x218:], 0x400)
+	copy(b[0x400:], pacgaImages[0]+"\x00")
+	binary.LittleEndian.PutUint32(b[m.foff+0x1000:], pacgaInsn)
+	cachePath := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(cachePath, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshSoftPacga(root, differ); err != nil {
+		t.Fatal(err)
+	}
+	gotBuf, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint32(gotBuf[m.foff+0x1000:]); got != udfInsn {
+		t.Fatalf("macOS libobjc PACGA = %#08x, want %#08x", got, udfInsn)
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/soft-pacga.version")
+	if sb, err := os.ReadFile(stamp); err != nil || string(sb) != softPacgaVersion {
+		t.Fatalf("stamp %q, %v", sb, err)
+	}
+}
