@@ -335,6 +335,16 @@ int main() {
               heap_addr >= vm::kHeapRangeLo && heap_addr + 0x970000 <= vm::kHeapRangeHi,
           "a heap-tagged allocation after it lands in the heap range");
     if (heap_addr) vm::deallocate(heap_addr, 0x970000);
+    // A heap-tagged request with its own hint inside the heap range (not its base) is a heap
+    // request all the same: it is placed there, not refused for having spilled out.
+    uint64_t hinted = vm::kHeapRangeLo + 64 * vm::kPage;
+    while (!vm::is_free(hinted, 0x970000) && hinted + 0x970000 < vm::kHeapRangeHi) hinted += 0x1000000;
+    const uint64_t hint = hinted;
+    check(vm::map_anon(&hinted, 0x970000, 0, 1 | (43u << 24), PROT_READ | PROT_WRITE) == 0 &&
+              hinted >= vm::kHeapRangeLo && hinted + 0x970000 <= vm::kHeapRangeHi,
+          "a heap-tagged allocation hinted inside the heap range lands there");
+    if (hinted != hint && hinted) printf("  (hinted %#llx, placed %#llx)\n", (unsigned long long)hint, (unsigned long long)hinted);
+    if (hinted) vm::deallocate(hinted, 0x970000);
     if (cage) vm::mark(cage, kCage, false);
   }
 

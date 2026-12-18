@@ -272,7 +272,7 @@ uint64_t mapped_bytes() {
   return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
-uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align, bool heap) {
   if (len == 0 || len > UINT64_MAX - (kPage - 1)) return 0;
   uint64_t n = round_up(len) / kPage;
   uint64_t top = (g_guest_hi - kGuestLo) / kPage;
@@ -317,8 +317,10 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   // The heap range is the heap-tagged allocations' (map_anon gives them no other): anything
   // else goes there last, once no other free range will do. Electron's V8 asks for 16 GiB
   // and more with a hint outside the guest range; placed in the heap range, it left no room
-  // for malloc, and every later heap-tagged vm_allocate failed (KERN_NO_SPACE).
-  const bool avoid_heap = hint != kHeapRangeLo;
+  // for malloc, and every later heap-tagged vm_allocate failed (KERN_NO_SPACE). Whether a
+  // request is a heap one is the caller's to say: a heap-tagged request may come with any
+  // hint inside the heap range (map_anon keeps the caller's).
+  const bool avoid_heap = !heap;
   constexpr uint64_t kHeapLoPage = (kHeapRangeLo - kGuestLo) / kPage;
   constexpr uint64_t kHeapHiPage = (kHeapRangeHi - kGuestLo) / kPage;
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
@@ -404,7 +406,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     bool heap = is_heap_tag(flags >> 24);
     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
     uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
-    addr = allocate(len, hint, align);
+    addr = allocate(len, hint, align, heap);
     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
       mark(addr, len, false);
       addr = 0;
