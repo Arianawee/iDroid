@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:51:06 +0000
+Subject: [PATCH] bundle: store y-inverted colour attachments bottom up
+
+OpenGL ES sets the private yInvert on the colour attachments of an EAGL
+drawable's renderbuffer (AppleMetalGLRenderer sends setYInvert: while it
+builds a pass). An Apple GPU stores such a pass's rows bottom up, and Core
+Animation shows the surface as stored, so every GL app appeared upside down.
+Draw such a pass into a Private texture of the target's shape and flip it
+into the target at the store, as turned surfaces are drawn.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxRotatedSurface.mm | 103 +++++++++++++++++++++----
+ 1 file changed, 88 insertions(+), 15 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341db4a49cb 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -8,6 +8,9 @@
+ #include "RgfxTurn.inc"
+ #endif
+ 
++#import <objc/message.h>
++#import <objc/runtime.h>
++
+ #include <atomic>
+ #include <mutex>
+ 
+@@ -116,6 +119,8 @@ fragment float4 rgfx_turn_fragment(RgfxTurnVertex in [[stage_in]],
+ 		t = uint2(w - 1 - s.y, s.x);
+ 	else if (rotation == 2)
+ 		t = uint2(w - 1 - s.x, h - 1 - s.y);
++	else if (rotation == 4)
++		t = uint2(s.x, h - 1 - s.y);
+ 	else
+ 		t = s;
+ 	return drawn.read(min(t, uint2(w - 1, h - 1)));
+@@ -168,37 +173,92 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
+ 	return state;
+ }
+ 
+-static void turn(id<RgfxTurnBuffer> buffer, RgfxTexture *surface, bool load)
++// Draws `from` into `to` through the turn `rotation` (rgfx_turn_fragment's).
++static void turnInto(id<RgfxTurnBuffer> buffer, id<MTLTexture> from, id<MTLTexture> to,
++                     uint32_t rotation, NSString *label)
+ {
+-	id<MTLTexture> drawn = surface.rgfxRotatedTarget;
+-	id<MTLRenderPipelineState> state = turnPipeline(buffer.device, surface.pixelFormat);
++	id<MTLRenderPipelineState> state = turnPipeline(buffer.device, to.pixelFormat);
+ 	if (state == nil)
+ 		return;
+ 	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+-	pass.colorAttachments[0].texture = load ? drawn : surface;
++	pass.colorAttachments[0].texture = to;
+ 	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+ 	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+ 	id<MTLRenderCommandEncoder> encoder = [buffer rgfxRenderEncoder:pass rotateTargets:NO];
+-	encoder.label = load ? @"RGFX load turned surface" : @"RGFX store turned surface";
++	encoder.label = label;
+ 	[encoder setRenderPipelineState:state];
+-	[encoder setFragmentTexture:load ? surface : drawn atIndex:0];
+-	const uint32_t r = static_cast<uint32_t>(surface.rotation);
+-	const uint32_t rotation = load ? 4 - r : r;
++	[encoder setFragmentTexture:from atIndex:0];
+ 	[encoder setFragmentBytes:&rotation length:sizeof rotation atIndex:0];
+ 	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+ 	[encoder endEncoding];
+ }
+ 
++static void turn(id<RgfxTurnBuffer> buffer, RgfxTexture *surface, bool load)
++{
++	id<MTLTexture> drawn = surface.rgfxRotatedTarget;
++	const uint32_t r = static_cast<uint32_t>(surface.rotation);
++	if (load)
++		turnInto(buffer, surface, drawn, 4 - r, @"RGFX load turned surface");
++	else
++		turnInto(buffer, drawn, surface, r, @"RGFX store turned surface");
++}
++
++// A colour attachment's private yInvert, which OpenGL ES sets on the attachments of an EAGL
++// drawable's renderbuffer (measured: AppleMetalGLRenderer of iOS 27.2.1 sends setYInvert: with
++// each attachment's inversion while it builds a pass). An Apple GPU stores such a pass's rows
++// bottom up; Core Animation shows the surface as stored.
++static bool yInverted(MTLRenderPassColorAttachmentDescriptor *a)
++{
++	static SEL sel = sel_registerName("yInvert");
++	return a.texture != nil && [a respondsToSelector:sel] &&
++	       ((BOOL (*)(id, SEL))objc_msgSend)(a, sel);
++}
++
++// The texture an inverted pass draws in instead of `target`: Private, of its shape, made once.
++static const char kRgfxInvertedDrawn = 0;
++static id<MTLTexture> invertedDrawn(id<MTLTexture> target)
++{
++	id<MTLTexture> drawn = objc_getAssociatedObject(target, &kRgfxInvertedDrawn);
++	if (drawn != nil)
++		return drawn;
++	MTLTextureDescriptor *d =
++	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
++	                                                       width:target.width
++	                                                      height:target.height
++	                                                   mipmapped:NO];
++	d.storageMode = MTLStorageModePrivate;
++	d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++	drawn = [target.device newTextureWithDescriptor:d];
++	if (drawn == nil) {
++		rgfxLogLine(@"RGFX: no texture of %lux%lu to draw a y-inverted pass in",
++		            (unsigned long)target.width, (unsigned long)target.height);
++		return nil;
++	}
++	objc_setAssociatedObject(target, &kRgfxInvertedDrawn, drawn, OBJC_ASSOCIATION_RETAIN);
++	static std::atomic<bool> said{false};
++	if (!said.exchange(true))
++		rgfxLogLine(@"RGFX: a y-inverted pass into a %lux%lu texture: drawn apart and stored "
++		            @"bottom up",
++		            (unsigned long)target.width, (unsigned long)target.height);
++	return drawn;
++}
++
+ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
+                                          MTLRenderPassDescriptor *__strong *stores)
+ {
+-	if (!gRgfxRotatedMade.load(std::memory_order_acquire))
+-		return pass;
++	const bool rotated = gRgfxRotatedMade.load(std::memory_order_acquire);
+ 	MTLRenderPassDescriptor *draw = nil;
+ 	for (NSUInteger i = 0; i < 8; i++) {
+ 		MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
+-		RgfxTexture *colour = turned(a.texture), *resolve = turned(a.resolveTexture);
+-		if (colour == nil && resolve == nil)
++		if (a.texture == nil && a.resolveTexture == nil)
++			continue;
++		RgfxTexture *colour = rotated ? turned(a.texture) : nil;
++		RgfxTexture *resolve = rotated ? turned(a.resolveTexture) : nil;
++		id<MTLTexture> inverted = nil;
++		if (colour == nil && a.texture.textureType == MTLTextureType2D && a.level == 0 &&
++		    yInverted(a) && invertedDrawn(a.texture) != nil)
++			inverted = a.texture;
++		if (colour == nil && resolve == nil && inverted == nil)
+ 			continue;
+ 		if (draw == nil) {
+ 			draw = [pass copy];
+@@ -207,13 +267,18 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
+ 		// Snapshot only these attachments. The client may reuse the descriptor immediately
+ 		// and may still choose the store action on the encoder.
+ 		MTLRenderPassColorAttachmentDescriptor *store = (*stores).colorAttachments[i];
+-		store.texture = colour;
++		store.texture = colour ?: inverted;
+ 		store.resolveTexture = resolve;
+ 		store.storeAction = a.storeAction;
+ 		if (colour != nil) {
+ 			if (a.loadAction == MTLLoadActionLoad)
+ 				turn(buffer, colour, true);
+ 			draw.colorAttachments[i].texture = colour.rgfxRotatedTarget;
++		} else if (inverted != nil) {
++			id<MTLTexture> drawn = invertedDrawn(inverted);
++			if (a.loadAction == MTLLoadActionLoad)
++				turnInto(buffer, inverted, drawn, 4, @"RGFX load y-inverted target");
++			draw.colorAttachments[i].texture = drawn;
+ 		}
+ 		if (resolve != nil)
+ 			draw.colorAttachments[i].resolveTexture = resolve.rgfxRotatedTarget;
+@@ -227,8 +292,16 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
+ 		MTLRenderPassColorAttachmentDescriptor *a = stores.colorAttachments[i];
+ 		const MTLStoreAction action = a.storeAction;
+ 		const bool both = action == MTLStoreActionStoreAndMultisampleResolve;
+-		if (a.texture != nil && (action == MTLStoreActionStore || both))
+-			turn(buffer, (RgfxTexture *)a.texture, false);
++		if (a.texture != nil && (action == MTLStoreActionStore || both)) {
++			if (turned(a.texture) != nil)
++				turn(buffer, (RgfxTexture *)a.texture, false);
++			else if (id<MTLTexture> drawn = objc_getAssociatedObject(a.texture, &kRgfxInvertedDrawn))
++				turnInto(buffer, drawn, a.texture, 4, @"RGFX store y-inverted target");
++		} else if (a.texture != nil && action == MTLStoreActionUnknown && turned(a.texture) == nil) {
++			// A pass ended with its store still unknown keeps its contents, as Metal's does.
++			if (id<MTLTexture> drawn = objc_getAssociatedObject(a.texture, &kRgfxInvertedDrawn))
++				turnInto(buffer, drawn, a.texture, 4, @"RGFX store y-inverted target");
++		}
+ 		if (a.resolveTexture != nil && (action == MTLStoreActionMultisampleResolve || both))
+ 			turn(buffer, (RgfxTexture *)a.resolveTexture, false);
+ 	}
