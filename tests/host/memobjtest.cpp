@@ -1653,6 +1653,36 @@ int main() {
     vm::release(src, 3 * len);
   }
 
+  // An exact protection of none (kExactProt with nothing else: what mach_vm_map leaves when
+  // VM_PROT_IS_MASK cuts a request down to nothing) maps an entry with no access; a plain 0
+  // is still the helper's default, readable.
+  {
+    uint64_t len = vm::kPage, eid = 0;
+    uint32_t port = 0;
+    if (memobj::make_entry(&len, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &port) ||
+        entry_of(port, &eid) != mig::Kobj::kMemEntry)
+      fatal("create exact-protection entry");
+    uint64_t none = 0x403000000ull, dflt = 0x403100000ull;
+    check(memobj::map_entry(eid, &none, vm::kPage, 0, 0, 0, false, memobj::kExactProt) == 0,
+          "map an entry with an exact protection of none");
+    check(memobj::map_entry(eid, &dflt, vm::kPage, 0, 0, 0, false, 0) == 0, "map an entry with the default protection");
+    bool faulted[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+      g_jmp_armed = 1;
+      if (sigsetjmp(g_jmp, 1) == 0) {
+        (void)*reinterpret_cast<volatile uint8_t*>(i ? dflt : none);
+      } else {
+        faulted[i] = true;
+      }
+      g_jmp_armed = 0;
+    }
+    check(faulted[0], "reading a mapping with an exact protection of none faults");
+    check(!faulted[1], "a mapping with the default protection reads");
+    vm::release(none, vm::kPage);
+    vm::release(dflt, vm::kPage);
+    ipc::port_deallocate(port);
+  }
+
   cleanup_dir(path::g_shm_dir);
   if (rmdir(root) != 0) fatal("rmdir %s failed", root);
   printf("memobjtest: %d passed, %d failed\n", g_pass, g_fail);

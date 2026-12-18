@@ -41,6 +41,10 @@ Ledger ledger_of(uint64_t index);
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
 
+// cur_prot of map_entry and map_entry_remote: 0 is the helper's default (read locally, read
+// and write remotely) unless kExactProt is set with it; with it, the low bits are the
+// protection as given, none included.
+inline constexpr int kExactProt = 0x100;
 // mach_vm_map of a memory entry (by its index, entry_index of the kobject data; the caller
 // checks the protections against entry_prot). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,

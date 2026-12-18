@@ -7,6 +7,7 @@
 #include "abi.h"
 #include <TargetConditionals.h>
 #include <mach/mach.h>
+#include <stdio.h>
 #include <string.h>
 #if TARGET_OS_OSX
 #include <mach/mach_vm.h>
@@ -29,6 +30,35 @@ static void try_map(const char* key, mach_port_t entry, vm_prot_t cur, vm_prot_t
   kern_return_t kr = map(entry, cur, max, &at);
   REC(key, "%d", kr);
   if (!kr) mach_vm_deallocate(mach_task_self(), at, 0x4000);
+}
+
+// What a mapping of the entry with these protections lets a process do: a child reads it,
+// and another writes it, and each records whether that faulted (the signal is left out: XNU
+// and Linux need not name a protection fault alike).
+static void access_of(const char* key, mach_port_t entry, vm_prot_t cur, vm_prot_t max) {
+  mach_vm_address_t at = 0;
+  // Inherited by the children that try it (map() inherits nothing).
+  kern_return_t kr = mach_vm_map(mach_task_self(), &at, 0x4000, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE, cur, max,
+                                 VM_INHERIT_SHARE);
+  if (kr) {
+    REC(key, "kr=%d", kr);
+    return;
+  }
+  int faulted[2];
+  for (int write = 0; write < 2; write++) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+      if (write) *(volatile char*)at = 1;
+      else (void)*(volatile char*)at;
+      _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    faulted[write] = WIFSIGNALED(st);
+  }
+  REC(key, "kr=0 read %s write %s", faulted[0] ? "faults" : "ok", faulted[1] ? "faults" : "ok");
+  mach_vm_deallocate(mach_task_self(), at, 0x4000);
 }
 
 int main(void) {
@@ -83,6 +113,21 @@ int main(void) {
     try_map("masked view mapped rw", masked, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE);
     try_map("masked view mapped r", masked, VM_PROT_READ, VM_PROT_READ);
   }
+
+  // What is left of the protections may be none: then the mapping gives no access. A
+  // masked executable request is readable (arm64: executable implies readable) where the
+  // maximum lets it be, and nothing where it does not; a current protection beyond the
+  // maximum is cut to it; none asked is none given.
+  access_of("ro entry mapped x masked, max x masked", ro, VM_PROT_EXECUTE | VM_PROT_IS_MASK,
+            VM_PROT_EXECUTE | VM_PROT_IS_MASK);
+  access_of("ro entry mapped x masked, max r", ro, VM_PROT_EXECUTE | VM_PROT_IS_MASK, VM_PROT_READ);
+  access_of("ro entry mapped x, max r", ro, VM_PROT_EXECUTE, VM_PROT_READ);
+  access_of("ro entry mapped x, max x masked", ro, VM_PROT_EXECUTE, VM_PROT_EXECUTE | VM_PROT_IS_MASK);
+  access_of("ro entry mapped none, max r", ro, VM_PROT_NONE, VM_PROT_READ);
+  access_of("rw entry mapped none, max rw", rw, VM_PROT_NONE, VM_PROT_READ | VM_PROT_WRITE);
+  access_of("rw entry mapped wx masked, max rwx masked", rw, VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_IS_MASK,
+            VM_PROT_ALL | VM_PROT_IS_MASK);
+  access_of("ro entry mapped r, max r", ro, VM_PROT_READ, VM_PROT_READ);
 
   // A named entry created read only.
   size = 0x4000;
