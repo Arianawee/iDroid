@@ -2413,23 +2413,25 @@ namespace {
 
 bool valid_exc_mask(uint32_t mask) { return (mask & ~kValidExcMask) == 0; }
 
-bool valid_exc_behavior(int32_t behavior) {
+bool valid_exc_behavior_flags(int32_t behavior) {
   const uint32_t b = static_cast<uint32_t>(behavior);
   const uint32_t base = b & ~kMachExcMask;
+  return !((base == kExcBehIdentityProtected || (b & kMachExcBacktracePreferred)) &&
+           !(b & kMachExcCodes));
+}
+
+bool valid_exc_behavior_base(int32_t behavior) {
+  const uint32_t base = static_cast<uint32_t>(behavior) & ~kMachExcMask;
   switch (base) {
     case kExcBehDefault:
     case kExcBehState:
     case kExcBehStateIdentity:
     case kExcBehIdentityProtected:
     case kExcBehStateIdentityProtected:
-      break;
+      return true;
     default:
       return false;
   }
-  if ((base == kExcBehIdentityProtected || (b & kMachExcBacktracePreferred)) &&
-      !(b & kMachExcCodes))
-    return false;
-  return true;
 }
 
 int resolve_exc_table(ExcTarget target, uint64_t target_id, int32_t expected_pid,
@@ -2465,9 +2467,10 @@ int validate_exc_set(uint32_t mask, uint32_t new_port_name, int32_t behavior,
   *new_id_out = 0;
   *new_key_out = 0;
   if (!valid_exc_mask(mask)) return 4;  // KERN_INVALID_ARGUMENT
+  if (!valid_exc_behavior_flags(behavior)) return 4;  // KERN_INVALID_ARGUMENT
   if (!new_port_name) return 0;
   if (new_port_name == kDead) return 17;  // KERN_INVALID_RIGHT
-  if (!valid_exc_behavior(behavior)) return 4;  // KERN_INVALID_ARGUMENT
+  if (!valid_exc_behavior_base(behavior)) return 4;  // KERN_INVALID_ARGUMENT
   Entry* ne = entry(new_port_name);
   if (!ne || ne->dead_urefs || ne->port == kDead || (!ne->send_urefs && !ne->recv) ||
       !port_alive(ne->port, ne->port_gen))
@@ -2484,12 +2487,8 @@ void collect_exc(ExcAction* table, uint32_t mask, ExceptionPorts* out) {
   for (uint32_t i = 1; i < kExcSlots; ++i) {
     if (!(mask & (1u << i))) continue;
     ExcAction& ex = table[i];
-    if (!ex.port_key) continue;
-    uint32_t pid = port_for_key(ex.port_key);
-    if (!pid) {
-      ex = {};
-      continue;
-    }
+    uint32_t pid = ex.port_key ? port_for_key(ex.port_key) : 0;
+    if (ex.port_key && !pid) ex = {};
     uint32_t k = 0;
     for (; k < out->count; ++k) {
       if (keys[k] == ex.port_key && out->behaviors[k] == ex.behavior && out->flavors[k] == ex.flavor) {
@@ -2502,8 +2501,12 @@ void collect_exc(ExcAction* table, uint32_t mask, ExceptionPorts* out) {
       out->masks[k] = (1u << i);
       out->behaviors[k] = ex.behavior;
       out->flavors[k] = ex.flavor;
-      g->ports[pid].srights++;
-      out->ports[k] = insert(pid, R_SEND);
+      if (pid) {
+        g->ports[pid].srights++;
+        out->ports[k] = insert(pid, R_SEND);
+      } else {
+        out->ports[k] = 0;
+      }
       out->count++;
     }
   }
@@ -2561,7 +2564,7 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
   uint64_t new_key = 0;
   if (int kr = validate_exc_set(mask, new_port_name, behavior, &new_id, &new_key)) return kr;
   ExcAction* table = nullptr;
-  if (int kr = resolve_exc_table(target, target_id, expected_pid, new_id != 0, &table)) return kr;
+  if (int kr = resolve_exc_table(target, target_id, expected_pid, true, &table)) return kr;
   collect_exc(table, mask, out);
   apply_exc(table, mask, new_id, new_key, behavior, flavor);
   return 0;

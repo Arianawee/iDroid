@@ -872,8 +872,12 @@ static void exception_ports_lifecycle() {
   const int me = ipc::current_task();
   const int32_t mypid = ipc::pid_of_task(me);
   ipc::ExceptionPorts ep{};
-  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 0,
-        "exception_ports: empty task get returns count=0");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, 0, &ep) == 0 && ep.count == 0,
+        "exception_ports: zero mask get returns count=0");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0 &&
+            ep.behaviors[0] == 0 && ep.flavors[0] == 0,
+        "exception_ports: empty task get returns coalesced null entry");
 
   uint32_t h1 = ipc::port_allocate(1), h2 = ipc::port_allocate(1);
   check(h1 && h2, "exception_ports: allocate handler ports");
@@ -899,8 +903,9 @@ static void exception_ports_lifecycle() {
         "exception_ports: EXCEPTION_IDENTITY_PROTECTED without MACH_EXCEPTION_CODES rejected");
   check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0xDEADFFFFu, kDefCodes, kArm64State) == 17,
         "exception_ports: dead name rejected with KERN_INVALID_RIGHT");
-  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 0,
-        "exception_ports: rejected calls leave handlers unchanged");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.ports[0] == 0,
+        "exception_ports: rejected calls leave handlers unset");
 
   // EXCEPTION_STATE_IDENTITY_PROTECTED (5) and EXCEPTION_IDENTITY_PROTECTED|MACH_EXCEPTION_CODES (0x80000004).
   constexpr int32_t kStateIdProt = 5;
@@ -916,14 +921,58 @@ static void exception_ports_lifecycle() {
             ep.count == 1 && ep.behaviors[0] == static_cast<int32_t>(0x80000005u),
         "exception_ports: EXCEPTION_STATE_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES preserved");
   check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release protected+codes send right");
-  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, kIdProtCodes, kArm64State) == 0 &&
-            ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0, 0, 0) == 0,
-        "exception_ports: EXCEPTION_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES accepted and cleared");
 
-  // Install h1 on two bits via swap; empty previous state returned.
+  // Mandatory flag checks also apply when clearing a handler (new_port == 0), while behavior 0 clears normally.
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0,
+                                 4 /*EXCEPTION_IDENTITY_PROTECTED*/, kArm64State) == 4,
+        "exception_ports: null clear with EXCEPTION_IDENTITY_PROTECTED without CODES rejected");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0,
+                                  0x20000001 /*BACKTRACE_PREFERRED|DEFAULT*/, kArm64State, &ep) == 4,
+        "exception_ports: null swap with BACKTRACE_PREFERRED without CODES rejected");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kBadAccess, &ep) == 0 &&
+            ep.count == 1 && ep.ports[0] != 0 &&
+            ep.behaviors[0] == static_cast<int32_t>(0x80000005u),
+        "exception_ports: rejected null clears preserve installed handler");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release preserved send right");
+
+  // Partial swap over partially unset masks returns both previous handlers and unset null entries;
+  // replaying saved entries restores every requested mask (including resetting previously unset bits to null).
+  ipc::ExceptionPorts saved{};
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, kIdProtCodes, kArm64State) == 0 &&
+            ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kAll, h2, kStateId, 1, &saved) == 0 &&
+            saved.count == 2,
+        "exception_ports: swap over partially populated mask returns both set and unset entries");
+  bool saw_h1 = false, saw_null = false;
+  for (uint32_t i = 0; i < saved.count; ++i) {
+    if (saved.masks[i] == kBadAccess && saved.ports[i] != 0 && saved.behaviors[i] == kIdProtCodes)
+      saw_h1 = true;
+    if (saved.masks[i] == kCrash && saved.ports[i] == 0 && saved.behaviors[i] == 0 && saved.flavors[i] == 0)
+      saw_null = true;
+  }
+  check(saw_h1 && saw_null, "exception_ports: swap returned h1 on kBadAccess and null on kCrash");
+  for (uint32_t i = 0; i < saved.count; ++i) {
+    check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, saved.masks[i], saved.ports[i],
+                                   saved.behaviors[i], saved.flavors[i]) == 0,
+          "exception_ports: replay saved swap entry");
+    if (saved.ports[i]) check(ipc::port_deallocate(saved.ports[i]) == 0, "exception_ports: release saved send right");
+  }
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: replay restores set and unset entries separately");
+  bool restored_h1 = false, restored_null = false;
+  for (uint32_t i = 0; i < ep.count; ++i) {
+    if (ep.masks[i] == kBadAccess && ep.ports[i] != 0 && ep.behaviors[i] == kIdProtCodes) restored_h1 = true;
+    if (ep.masks[i] == kCrash && ep.ports[i] == 0) restored_null = true;
+    if (ep.ports[i]) check(ipc::port_deallocate(ep.ports[i]) == 0, "exception_ports: release restored get send right");
+  }
+  check(restored_h1 && restored_null, "exception_ports: replay cleared previously unset kCrash back to null");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0, 0, 0) == 0,
+        "exception_ports: clear kBadAccess after replay");
+
+  // Install h1 on two bits via swap; initial swap returns coalesced null entry for kAll.
   check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kAll, h1, kDefCodes, kArm64State, &ep) == 0 &&
-            ep.count == 0,
-        "exception_ports: initial task swap returns empty previous set");
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0 &&
+            ep.behaviors[0] == 0 && ep.flavors[0] == 0,
+        "exception_ports: initial task swap returns coalesced null previous set");
 
   // Get groups identical (port, behavior, flavor) bits into one entry.
   check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 1 &&
@@ -973,16 +1022,17 @@ static void exception_ports_lifecycle() {
   check(ipc::port_deallocate(ep.ports[0]) == 0 && ipc::port_deallocate(ep.ports[1]) == 0,
         "exception_ports: release parent get send rights");
 
-  // Null clears kBadAccess; destroying h1's receive right clears kCrash on next get.
+  // Null clears kBadAccess; destroying h1's receive right clears kCrash to null on next get.
   check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0, 0, 0) == 0,
         "exception_ports: null port clears mask");
-  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 1 &&
-            ep.masks[0] == kCrash,
-        "exception_ports: only kCrash remains after clearing kBadAccess");
-  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release remaining get send right");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: cleared kBadAccess and live kCrash returned after clear");
+  for (uint32_t i = 0; i < ep.count; ++i)
+    if (ep.ports[i]) check(ipc::port_deallocate(ep.ports[i]) == 0, "exception_ports: release get send right");
   check(ipc::port_destruct(h1, 0, 0) == 0, "exception_ports: destroy h1 receive right");
-  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 0,
-        "exception_ports: dead handler omitted from get");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0,
+        "exception_ports: dead handler coalesced into null entry on get");
   check(ipc::port_destruct(h2, 0, 0) == 0, "exception_ports: destroy h2");
 
   // Thread and host exception ports.
@@ -990,10 +1040,10 @@ static void exception_ports_lifecycle() {
   uint32_t th = ipc::kobject_port(mig::Kobj::kThread, 0);
   check(h3 && th, "exception_ports: allocate thread and handler ports");
   check(ipc::exception_ports_get(ipc::ExcTarget::kThread, th, -1, kAll, &ep) == 0 && ep.count == 0,
-        "exception_ports: fresh thread has no handlers");
+        "exception_ports: fresh unallocated thread get has count=0");
   check(ipc::exception_ports_swap(ipc::ExcTarget::kThread, th, -1, kBadAccess, h3, kDefCodes, kArm64State, &ep) == 0 &&
-            ep.count == 0,
-        "exception_ports: thread swap installs handler");
+            ep.count == 1 && ep.masks[0] == kBadAccess && ep.ports[0] == 0,
+        "exception_ports: initial thread swap returns coalesced null entry");
   check(ipc::exception_ports_swap(ipc::ExcTarget::kThread, th, -1, kBadAccess, 0, 0, 0, &ep) == 0 &&
             ep.count == 1 && ep.masks[0] == kBadAccess && ep.ports[0] != 0,
         "exception_ports: thread swap to null returns previous handler");
@@ -1004,8 +1054,8 @@ static void exception_ports_lifecycle() {
   check(ipc::port_deallocate(th) == 0, "exception_ports: release dead thread port");
 
   check(ipc::exception_ports_swap(ipc::ExcTarget::kHost, 0, -1, kCrash, h3, kDefCodes, kArm64State, &ep) == 0 &&
-            ep.count == 0,
-        "exception_ports: host swap installs handler");
+            ep.count == 1 && ep.masks[0] == kCrash && ep.ports[0] == 0,
+        "exception_ports: initial host swap returns null previous entry");
   check(ipc::exception_ports_swap(ipc::ExcTarget::kHost, 0, -1, kCrash, 0, 0, 0, &ep) == 0 &&
             ep.count == 1 && ep.masks[0] == kCrash && ep.ports[0] != 0,
         "exception_ports: host swap to null returns previous handler");
