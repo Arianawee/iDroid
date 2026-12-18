@@ -288,11 +288,14 @@ int main(int argc, char** argv) {
     // changes. iDroid's does (--phone-display): SpringBoard would lay the home screen out for
     // the cached screen (icons of a 320-point layout on a 390-point screen). The cache is
     // dropped when the display, or whether it has a Dynamic Island (--dynamic-island, the
-    // device tree's shape of it), differs from the last boot's, recorded beside the root.
+    // device tree's shape of it), differs from the last boot's, recorded beside the root. The
+    // display is the one IOKit describes: --panel's where it is given.
     const auto& phone = identity::get();
+    const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
+    const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
     char mode[48];
-    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", phone.panel_width, phone.panel_height,
-             identity::display_scale(), iokit::g_dynamic_island ? " island" : "");
+    snprintf(mode, sizeof mode, "%ux%u@%u%s\n", width, height, identity::display_scale(),
+             iokit::g_dynamic_island ? " island" : "");
     std::string d(root);
     while (d.size() > 1 && d.back() == '/') d.pop_back();
     size_t slash = d.find_last_of('/');

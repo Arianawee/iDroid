@@ -1405,17 +1405,12 @@ void load() {
       d.s.assign(reinterpret_cast<const char*>(&v), 4);
       return d;
     };
-    auto set = [](Node& n, const char* key, Value v) {
-      for (auto& [k, old] : n.props.dict)
-        if (k == key) { old = std::move(v); return; }
-      n.props.dict.emplace_back(key, std::move(v));
-    };
-    if (!native_island) set(*product, "island-notch-location", u32(1));
-    set(*product, "artwork-device-subtype", u32(model->subtype));
+    if (!native_island) set_prop(product->props, "island-notch-location", u32(1));
+    set_prop(product->props, "artwork-device-subtype", u32(model->subtype));
     // The radius in pixels, then the scale it is at.
     Value corner = u32(model->corner * scale);
     corner.s += u32(scale).s;
-    set(*product, "display-corner-radius", std::move(corner));
+    set_prop(product->props, "display-corner-radius", std::move(corner));
   }
   sync_display_timing();
   configure_platform();
