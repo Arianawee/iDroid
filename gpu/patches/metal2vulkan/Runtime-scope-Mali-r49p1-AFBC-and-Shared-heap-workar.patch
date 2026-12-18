@@ -2,22 +2,23 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: eepytofu <100450669+eepytofu@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 13:02:31 +0000
 Subject: [PATCH] Runtime: scope Mali r49p1 AFBC and Shared heap workarounds
- except v1.r49p1-03bet0
+ except verified 03bet0
 
 The Mali r49p1 AFBC and declared Shared heap coherence workarounds from
 #2258 matched ARM_PROPRIETARY driverVersion 0x0c401000..0x0c401001 across
 all r49p1 DDK builds after reproducing on Xiaomi Pad 7S Pro / XRing O1
 (where only driver_id=9 and driver_version=0x0c401000 were recorded,
-without driverInfo). MediaTek MT6991 (Mali-G925) ships
+without driverInfo). MediaTek MT6991 (Mali-G925) ships exact driverInfo
 "v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7" under the same
 0x0c401000 driverVersion without AFBC 16x16 black tiles or Shared heap
 scrolling flashes, while paying global 2D colour AFBC disablement and
 extra Shared heap cache maintenance per present.
 
-Extend driver_bugs::Row with an optional driver_info_exclude_prefix
-matched as a byte prefix against vulkan12.driver_info in applying(), and
-exclude "v1.r49p1-03bet0" on DriverBug::OptimalColorAfbc and
-DriverBug::DeclaredSharedHeapCoherence so XRing O1 and all unverified or
+Extend driver_bugs::Row with an optional driver_info_exclude matched as
+exact bytes against vulkan12.driver_info in applying(), and exclude only
+"v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7" on
+DriverBug::OptimalColorAfbc and DriverBug::DeclaredSharedHeapCoherence so
+XRing O1, other v1.r49p1-03bet0.* suffixes, and all unverified or
 empty-driverInfo 0x0c401000 builds keep both workarounds active by
 default. Also log applied driver_bugs under M2V_DUMP_SPIRV and update
 the driver_bugs and one_path tests.
@@ -28,11 +29,11 @@ Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |   6 +-
- .../metal2vulkan-runtime/src/driver_bugs.rs   |  67 +++++++----
- .../src/tests/driver_bugs.rs                  | 108 ++++++++++++++----
- .../src/tests/one_path.rs                     |  14 ++-
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |  65 ++++++---
+ .../src/tests/driver_bugs.rs                  | 128 +++++++++++++++---
+ .../src/tests/one_path.rs                     |  14 +-
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- 5 files changed, 149 insertions(+), 48 deletions(-)
+ 5 files changed, 167 insertions(+), 48 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
 index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..2b9571a0a3184d2376b857a8069b21a2590a7054 100644
@@ -57,7 +58,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..2b9571a0a3184d2376b857a8069b21a2
          }
          // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d4dd9c972 100644
+index dbd790da77c83f6f774289caa7c8501bbe8972e8..f42d58edbc7f86abe8bcc574be2b81483be4d3be 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
 @@ -12,20 +12,23 @@ use crate::floor::DriverBug;
@@ -65,13 +66,13 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
  /// One row of [`ROWS`]: `bug` on the drivers of `driver` from version `first` (Vulkan's
  /// `driverVersion`, in the driver's own encoding) up to and not at `fixed`, or every later version
 -/// where no fixed driver exists.
-+/// where no fixed driver exists, optionally excluding a `driverInfo` byte prefix.
++/// where no fixed driver exists, optionally excluding an exact `driverInfo` byte string.
  struct Row {
      bug: DriverBug,
      driver: vk::DriverId,
      first: u32,
      fixed: Option<u32>,
-+    driver_info_exclude_prefix: Option<&'static str>,
++    driver_info_exclude: Option<&'static str>,
  }
  
  /// The rows, each written `DriverBug { ... }` with one field a line: `bug`; `driver`; `versions`,
@@ -81,8 +82,8 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
 -/// applies inside its range and not at the fixed version. The macro keeps `repro`, `report` and
 -/// `dies` in the source, for the reader and `tests::one_path`, and builds a [`Row`] of the rest.
 +/// `first..fixed` or, while no fixed driver exists, `first..`; optionally
-+/// `driver_info_exclude_prefix`, skipping drivers whose Vulkan `driverInfo` starts with those
-+/// leading bytes; `repro`, the minimal repro's path in this repository or its https reference;
++/// `driver_info_exclude`, skipping drivers whose Vulkan `driverInfo` matches those exact
++/// bytes; `repro`, the minimal repro's path in this repository or its https reference;
 +/// `report`, where the repro was filed, its https reference; and `dies`, where the range is closed,
 +/// the test of this crate that holds the row applies inside its range and not at the fixed version.
 +/// The macro keeps `repro`, `report` and `dies` in the source, for the reader and
@@ -94,17 +95,17 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
      (@fixed $fixed:literal) => {
          Some($fixed)
      };
-+    (@exclude_prefix) => {
++    (@exclude) => {
 +        None
 +    };
-+    (@exclude_prefix $prefix:literal) => {
-+        Some($prefix)
++    (@exclude $info:literal) => {
++        Some($info)
 +    };
      ($(DriverBug {
          bug: $bug:expr,
          driver: $driver:expr,
          versions: $first:literal..$($fixed:literal)?,
-+        $(driver_info_exclude_prefix: $exclude_prefix:literal,)?
++        $(driver_info_exclude: $exclude:literal,)?
          repro: $repro:literal,
          $(report: $report:literal,)?
          $(dies: $dies:literal,)?
@@ -112,11 +113,11 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
              driver: $driver,
              first: $first,
              fixed: rows!(@fixed $($fixed)?),
-+            driver_info_exclude_prefix: rows!(@exclude_prefix $($exclude_prefix)?),
++            driver_info_exclude: rows!(@exclude $($exclude)?),
          },)*]
      };
  }
-@@ -69,38 +80,51 @@ const ROWS: &[Row] = rows! {
+@@ -69,38 +80,49 @@ const ROWS: &[Row] = rows! {
          versions: 0..,
          repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
      },
@@ -130,14 +131,15 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
 +    // enabled produce persistent 16x16 black tiles on translucent/composited windows. Probing
 +    // EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE via ImageQuery for formats with optimal
 +    // STORAGE_IMAGE support keeps them uncompressed and eliminates the tiles. MediaTek MT6991
-+    // (Mali-G925) ships `v1.r49p1-03bet0` under the same 0x0c401000 driverVersion without this bug,
-+    // so exclude `v1.r49p1-03bet0` while keeping the workaround active on every other 0x0c401000
-+    // build and when driverInfo is absent.
++    // (Mali-G925) ships `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7` under the same
++    // 0x0c401000 driverVersion without this bug, so exclude only that verified driverInfo string
++    // while keeping the workaround active on every other 0x0c401000 build and when driverInfo is
++    // absent.
      DriverBug {
          bug: DriverBug::OptimalColorAfbc,
          driver: vk::DriverId::ARM_PROPRIETARY,
          versions: 0x0c40_1000..0x0c40_1001,
-+        driver_info_exclude_prefix: "v1.r49p1-03bet0",
++        driver_info_exclude: "v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7",
          repro: "https://github.com/tiann/iDroid/pull/2258",
          dies: "mali_optimal_color_afbc_bug_range",
      },
@@ -150,13 +152,13 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
 +    // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
 +    // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
 +    // scrolling. Keep full cache maintenance for non-import Shared heaps across 0x0c401000 builds
-+    // except verified-clean `v1.r49p1-03bet0` (MediaTek MT6991), while leaving direct host imports
-+    // and all other non-coherent devices unchanged.
++    // except verified-clean `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7` (MediaTek MT6991),
++    // while leaving direct host imports and all other non-coherent devices unchanged.
      DriverBug {
          bug: DriverBug::DeclaredSharedHeapCoherence,
          driver: vk::DriverId::ARM_PROPRIETARY,
          versions: 0x0c40_1000..0x0c40_1001,
-+        driver_info_exclude_prefix: "v1.r49p1-03bet0",
++        driver_info_exclude: "v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7",
          repro: "https://github.com/tiann/iDroid/pull/2258",
          dies: "mali_declared_shared_heap_coherence_bug_range",
      },
@@ -172,16 +174,13 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
          .filter(|row| row.driver == driver && row.first <= version)
          .filter(|row| row.fixed.is_none_or(|fixed| version < fixed))
 +        .filter(|row| {
-+            if let Some(excluded) = row.driver_info_exclude_prefix {
-+                !info.starts_with(excluded.as_bytes())
-+            } else {
-+                true
-+            }
++            row.driver_info_exclude
++                .is_none_or(|excluded| info != excluded.as_bytes())
 +        })
          .map(|row| row.bug)
          .collect()
  }
-@@ -111,5 +135,8 @@ pub(crate) fn applying(
+@@ -111,5 +133,8 @@ pub(crate) fn applying(
      properties: &vk::PhysicalDeviceProperties,
      vulkan12: &vk::PhysicalDeviceVulkan12Properties<'_>,
  ) -> Vec<DriverBug> {
@@ -192,7 +191,7 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..f9ab512ce0fdf8a5a87d887ee521687d
 +    applying_to(vulkan12.driver_id, properties.driver_version, info)
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff38bc9e7f 100644
+index 8ec2983f72453c07dfb83befd601d5e5cf73682d..93615b31effa48adea63265f941c889499a8e7b0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 @@ -5,9 +5,12 @@
@@ -203,7 +202,7 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
 +use crate::driver_bugs::{applying, applying_to};
  use crate::floor::DriverBug;
  
-+/// ARM Mali r49p1 DDK `03bet0` `driverInfo` captured on MediaTek MT6991 (Mali-G925).
++/// Verified-clean ARM Mali r49p1 DDK `driverInfo` captured on MediaTek MT6991 (Mali-G925).
 +const MALI_R49P1_03BET0: &[u8] = b"v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7";
 +
  /// AMDVLK 2025.Q2.1's `driverVersion`, its last release: the driver's major version, 2, above 22
@@ -230,15 +229,15 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
              let id = driver.as_raw();
              assert!(
                  driver == amdvlk || bugs.is_empty(),
-@@ -50,37 +53,90 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+@@ -50,37 +53,110 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
      }
  }
  
 -/// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
 -/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
 +/// The ARM Mali AFBC row applies to ARM's proprietary driver at `0x0c40_1000` except on the
-+/// verified-clean `v1.r49p1-03bet0` `driverInfo` build prefix, dies at `0x0c40_1001`, and leaves
-+/// other Mali versions and other drivers untouched.
++/// exact verified-clean `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7` `driverInfo` string,
++/// dies at `0x0c40_1001`, and leaves other Mali versions and other drivers untouched.
  #[test]
  fn mali_optimal_color_afbc_bug_range() {
      let mali = vk::DriverId::ARM_PROPRIETARY;
@@ -250,13 +249,20 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
 +    assert!(
 +        applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0").contains(&DriverBug::OptimalColorAfbc)
 +    );
-+    assert_eq!(
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0").contains(&DriverBug::OptimalColorAfbc)
++    );
++    assert!(
++        applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef")
++            .contains(&DriverBug::OptimalColorAfbc)
++    );
+     assert_eq!(
+-        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
 +        applying_to(mali, 0x0c40_1000, MALI_R49P1_03BET0),
 +        Vec::<DriverBug>::new()
 +    );
 +    assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
-     assert_eq!(
--        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
++    assert_eq!(
 +        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b""),
          Vec::<DriverBug>::new()
      );
@@ -265,8 +271,9 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
 -/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
 -/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
 +/// The ARM Mali declared-shared-heap row applies to ARM's proprietary driver at `0x0c40_1000`
-+/// except on the verified-clean `v1.r49p1-03bet0` `driverInfo` build prefix, dies at `0x0c40_1001`,
-+/// and leaves Mali-G52/G715 and all other drivers untouched.
++/// except on the exact verified-clean `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7`
++/// `driverInfo` string, dies at `0x0c40_1001`, and leaves Mali-G52/G715 and all other drivers
++/// untouched.
  #[test]
  fn mali_declared_shared_heap_coherence_bug_range() {
      let mali = vk::DriverId::ARM_PROPRIETARY;
@@ -276,6 +283,10 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
 +    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), Vec::<DriverBug>::new());
 +    assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::DeclaredSharedHeapCoherence));
 +    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0")
++        .contains(&DriverBug::DeclaredSharedHeapCoherence));
++    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0")
++        .contains(&DriverBug::DeclaredSharedHeapCoherence));
++    assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-03bet0.deadbeef")
 +        .contains(&DriverBug::DeclaredSharedHeapCoherence));
 +    assert_eq!(
 +        applying_to(mali, 0x0c40_1000, MALI_R49P1_03BET0),
@@ -291,9 +302,10 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
  
 +/// `applying` reads `vulkan12.driver_info` as NUL-terminated bytes without requiring valid UTF-8,
 +/// keeps the Mali r49p1 rows active when `driver_info` is empty, lacks a NUL terminator, or names
-+/// any other build, and excludes only the `v1.r49p1-03bet0` build prefix.
++/// any other build (including other `v1.r49p1-03bet0.*` suffixes), and excludes only the exact
++/// verified `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7` string.
 +#[test]
-+fn applying_reads_vulkan12_driver_info_prefix() {
++fn applying_reads_vulkan12_driver_info_exact() {
 +    assert_eq!(vk::MAX_DRIVER_INFO_SIZE, 256);
 +    let check_buf = |raw: [u8; 256]| {
 +        let properties = vk::PhysicalDeviceProperties {
@@ -321,21 +333,28 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
 +    assert_eq!(check_buf([0; 256]), mali_r49p1_bugs);
 +    assert_eq!(check_buf([b'v'; 256]), mali_r49p1_bugs);
 +    assert_eq!(check(b"v1.r49p1-03bet"), mali_r49p1_bugs);
++    assert_eq!(check(b"v1.r49p1-03bet0"), mali_r49p1_bugs);
++    assert_eq!(check(b"v1.r49p1-03bet0.deadbeef"), mali_r49p1_bugs);
++    assert_eq!(
++        check(b"v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7.extra"),
++        mali_r49p1_bugs
++    );
 +    assert_eq!(check(b"v1.r49p1-01eac0"), mali_r49p1_bugs);
 +    assert_eq!(check(b"\xff\xfe"), mali_r49p1_bugs);
-+    assert_eq!(check(b"v1.r49p1-03bet0.\xff"), Vec::<DriverBug>::new());
++    assert_eq!(check(b"v1.r49p1-03bet0.\xff"), mali_r49p1_bugs);
 +}
 +
  /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
 -/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
 -/// Its capabilities line is printed, for the leg's log.
 +/// graphics pipeline libraries where Vulkan names AMD's open-source driver, the two Mali r49p1
-+/// rows on ARM's `0x0c40_1000` driver except `v1.r49p1-03bet0`, and no row elsewhere. Its
++/// rows on ARM's `0x0c40_1000` driver except verified
++/// `v1.r49p1-03bet0.4505ac1771886c7c25f13653ad4cdff7`, and no row elsewhere. Its
 +/// capabilities line is printed, for the leg's log.
  #[cfg(any(m2v_gpu, m2v_cpu_icd))]
  #[test]
  fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
-@@ -98,21 +154,33 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+@@ -98,21 +174,33 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
          // the driver's properties; `driver` lives through the call.
          unsafe { vk_instance.get_physical_device_properties2(physical.raw(), &mut properties) };
          let version = properties.properties.driver_version;
@@ -349,7 +368,7 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..5b1581f048c13d59337f4c1186b128ff
          let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
 +        let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
 +            && version == 0x0c40_1000
-+            && !info.starts_with(b"v1.r49p1-03bet0");
++            && info != MALI_R49P1_03BET0;
          let want: &[DriverBug] = if amdvlk {
              &[DriverBug::PipelineLibraries]
 +        } else if mali_r49p1 {
