@@ -24,6 +24,8 @@ final class Kernel {
     private static final String TAG = "iDroid";
     private static final long PANEL_GONE_MS = 5000;  // for a killed system's panel link to close
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
+    /** In the "panel" preferences: whether the phone boots with iOS's Dynamic Island (--dynamic-island). */
+    static final String DYNAMIC_ISLAND = "dynamic_island";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
     private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
@@ -250,6 +252,9 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
+            if (c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(DYNAMIC_ISLAND, false)
+                    && !extra.contains("--dynamic-island"))
+                cmd.add("--dynamic-island");
         }
         if (cpuDisplay) {
             // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
