@@ -1375,11 +1375,20 @@ void load() {
           v.s[0] = static_cast<char>(identity::display_scale());
     }
   }
-  if (g_dynamic_island && identity::phone()) {
-    // MobileGestalt's DeviceSupportsDynamicIsland is /product's island-notch-location being
-    // nonzero. The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status
-    // bar around it, the corners) follows /product's artwork-device-subtype and
-    // display-corner-radius, which on this tree are the iPhone 14's notch: describe the island
+  // MobileGestalt's DeviceSupportsDynamicIsland is /product's island-notch-location being
+  // nonzero. A firmware made for an island iPhone says so itself, and keeps its island whatever
+  // --dynamic-island says: its screen has no notch to fall back to.
+  Node* product = nullptr;
+  for (auto& n : g_nodes)
+    if (n.name == "product") product = &n;
+  bool native_island = false;
+  if (product)
+    if (const Value* v = product->props.get("island-notch-location"))
+      native_island = v->s.find_first_not_of('\0') != std::string::npos;
+  if (product && identity::phone() && (g_dynamic_island || native_island)) {
+    // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
+    // around it, the corners) follows /product's artwork-device-subtype and
+    // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
     // phone (kernel/gen/island_phones.inc) whose screen in points is nearest the panel's.
     const unsigned scale = identity::display_scale();
     const int w = static_cast<int>(kPanelWidth / scale), h = static_cast<int>(kPanelHeight / scale);
@@ -1401,15 +1410,12 @@ void load() {
         if (k == key) { old = std::move(v); return; }
       n.props.dict.emplace_back(key, std::move(v));
     };
-    for (auto& n : g_nodes) {
-      if (n.name != "product") continue;
-      set(n, "island-notch-location", u32(1));
-      set(n, "artwork-device-subtype", u32(model->subtype));
-      // The radius in pixels, then the scale it is at.
-      Value corner = u32(model->corner * scale);
-      corner.s += u32(scale).s;
-      set(n, "display-corner-radius", std::move(corner));
-    }
+    if (!native_island) set(*product, "island-notch-location", u32(1));
+    set(*product, "artwork-device-subtype", u32(model->subtype));
+    // The radius in pixels, then the scale it is at.
+    Value corner = u32(model->corner * scale);
+    corner.s += u32(scale).s;
+    set(*product, "display-corner-radius", std::move(corner));
   }
   sync_display_timing();
   configure_platform();
