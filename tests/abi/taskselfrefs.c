@@ -76,9 +76,21 @@ int main(void) {
       mach_msg_port_descriptor_t d;
       mach_msg_trailer_t t;
     } r = {0};
-    // What was sent (if it was) is taken off the queue; only the spare reference's is recorded.
+    // What was sent (if it was) is taken off the queue and recorded before the references are
+    // counted again: XNU refused the last reference's move, so its receive times out.
     kern_return_t kr = mach_msg(&r.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof r, rcv, 0, 0);
-    if (!last) {
+    if (last) {
+      int send = -1, task = -1;
+      if (!kr) {
+        mach_port_type_t type = 0;
+        mach_port_type(self, r.d.name, &type);
+        send = !!(type & MACH_PORT_TYPE_SEND);
+        struct task_basic_info info;
+        mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
+        task = task_info(r.d.name, TASK_BASIC_INFO, (task_info_t)&info, &count);
+      }
+      REC("last reference, received", "%#x send %d task_info %#x", kr, send, task);
+    } else {
       REC("spare reference, received", "%#x", kr);
       if (!kr) {
         mach_port_type_t type = 0;
