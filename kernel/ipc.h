@@ -197,6 +197,8 @@ bool port_is_receive(uint32_t name);
 // Threads blocked receiving on the port or port set `name` is in task's space (-1: neither
 // there); for tests, as semaphore_waiters.
 int port_receive_waiters(int task, uint32_t name);
+// Threads blocked sending to a full port `name` in task's space (-1: not a live port name).
+int port_send_waiters(int task, uint32_t name);
 
 // --- messages ----------------------------------------------------------------------
 // mach_msg2 in scalar form: the header comes in registers, the rest from `buf`.
