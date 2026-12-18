@@ -167,6 +167,7 @@ struct Port {
   uint32_t el_assoc_gen;
   bool el_waiting;
   NotifyRef pd_notify;  // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
+  struct ExcAction* exc_ports;  // lazily allocated per-thread exception actions (kExcSlots entries)
   int32_t owner_task;  // kernel objects that are a task's (its threads, its semaphores): that
                        // task; they end with it. -1: none
   uint32_t owner_prev, owner_next;  // intrusive list on owner_task's owned_head
@@ -194,6 +195,13 @@ struct Entry {
 constexpr uint32_t kMaxPorts = 1u << 16;
 constexpr uint32_t kMaxNames = 1u << 16;
 constexpr int kRing = 1024;
+constexpr uint32_t kExcSlots = kMaxExceptionPorts;
+
+struct ExcAction {
+  uint64_t port_key;
+  int32_t behavior;
+  int32_t flavor;
+};
 
 struct Task {
   bool used;
@@ -202,6 +210,7 @@ struct Task {
   uint32_t task_name_port;      // port id of its restricted task_name port
   uint64_t special[16];         // special ports (port keys, a send right each)
   uint32_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS
+  ExcAction exc[kExcSlots];     // task exception handlers (indexed by exception type bit)
   uint32_t name_next;
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
@@ -235,6 +244,7 @@ struct Ipc {
   uint32_t task_hi;             // one past highest task slot ever allocated
   uint32_t host_port, host_priv_port, clock_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
+  ExcAction host_exc[kExcSlots];  // host exception handlers (indexed by exception type bit)
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   Port ports[kMaxPorts];
@@ -1062,6 +1072,14 @@ void kill_port(uint32_t id, bool wake_self) {
   set_recv_task(p, -1);
   p.recv_moves++;
   leave_sets(id);
+  if (p.exc_ports) {
+    ExcAction* ea = p.exc_ports;
+    p.exc_ports = nullptr;
+    for (uint32_t i = 0; i < kExcSlots; ++i) {
+      if (ea[i].port_key) drop_send(port_for_key(ea[i].port_key));
+    }
+    shm::free(ea);
+  }
   // XNU's ipc_port_destroy turns a pending no-senders request into a send-once
   // notification; take it before draining so queued send rights cannot fire it.
   NotifyRef ns = p.ns_notify;
@@ -2104,6 +2122,13 @@ int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
       g->ports[id].srights++;
     }
   }
+  for (uint32_t i = 1; i < kExcSlots; ++i) {
+    const ExcAction& pe = g->tasks[parent].exc[i];
+    if (uint32_t id = port_for_key(pe.port_key)) {
+      g->tasks[t].exc[i] = pe;
+      g->ports[id].srights++;
+    }
+  }
   if (inherit_vm) {
     g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
     g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
@@ -2178,6 +2203,11 @@ void task_destroy(int t, int32_t pid) {
   };
   for (auto& right : tk.special) drop_send(port_for_key(consume(right)));
   for (auto& right : tk.registered) drop_send(consume(right));
+  for (auto& ex : tk.exc) {
+    uint64_t key = ex.port_key;
+    ex = {};
+    drop_send(port_for_key(key));
+  }
   // Its threads and semaphores go with it (whoever else holds a right has a dead name).
   while (uint32_t id = tk.owned_head) {
     owner_unlink(id);
@@ -2363,6 +2393,141 @@ int registered_set(int t, int which, uint32_t name) {
   }
   drop_send(g->tasks[t].registered[which]);
   g->tasks[t].registered[which] = id;
+  return 0;
+}
+
+namespace {
+
+int resolve_exc_table(ExcTarget target, uint64_t target_id, bool create_for_thread, ExcAction** out_table) {
+  *out_table = nullptr;
+  switch (target) {
+    case ExcTarget::kHost:
+      *out_table = g->host_exc;
+      return 0;
+    case ExcTarget::kTask: {
+      int t = static_cast<int>(target_id);
+      if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return 16;  // KERN_INVALID_TASK
+      *out_table = g->tasks[t].exc;
+      return 0;
+    }
+    case ExcTarget::kThread: {
+      Entry* te = entry(static_cast<uint32_t>(target_id));
+      if (!te || te->dead_urefs || te->port == kDead || !port_alive(te->port, te->port_gen))
+        return 4;  // KERN_INVALID_ARGUMENT
+      Port& p = g->ports[te->port];
+      if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread) return 4;
+      if (!p.exc_ports && create_for_thread) p.exc_ports = shm::make<ExcAction>(kExcSlots);
+      *out_table = p.exc_ports;
+      return 0;
+    }
+  }
+  return 4;
+}
+
+int validate_exc_set(uint32_t mask, uint32_t new_port_name, int32_t behavior,
+                     uint32_t* new_id_out, uint64_t* new_key_out) {
+  *new_id_out = 0;
+  *new_key_out = 0;
+  if (mask & 1u) return 4;  // KERN_INVALID_ARGUMENT (bit 0 is unused on XNU)
+  if (!new_port_name) return 0;
+  if (new_port_name == kDead) return 17;  // KERN_INVALID_RIGHT
+  const uint32_t base = static_cast<uint32_t>(behavior) & 0x0FFFFFFFu;
+  if (base < 1 || base > 4) return 4;  // EXCEPTION_DEFAULT..EXCEPTION_IDENTITY_PROTECTED
+  Entry* ne = entry(new_port_name);
+  if (!ne || ne->dead_urefs || ne->port == kDead || (!ne->send_urefs && !ne->recv) ||
+      !port_alive(ne->port, ne->port_gen))
+    return 17;  // KERN_INVALID_RIGHT
+  *new_id_out = ne->port;
+  *new_key_out = port_key(ne->port);
+  return 0;
+}
+
+void collect_exc(ExcAction* table, uint32_t mask, ExceptionPorts* out) {
+  *out = {};
+  if (!table) return;
+  uint64_t keys[kMaxExceptionPorts] = {};
+  for (uint32_t i = 1; i < kExcSlots; ++i) {
+    if (!(mask & (1u << i))) continue;
+    ExcAction& ex = table[i];
+    if (!ex.port_key) continue;
+    uint32_t pid = port_for_key(ex.port_key);
+    if (!pid) {
+      ex = {};
+      continue;
+    }
+    uint32_t k = 0;
+    for (; k < out->count; ++k) {
+      if (keys[k] == ex.port_key && out->behaviors[k] == ex.behavior && out->flavors[k] == ex.flavor) {
+        out->masks[k] |= (1u << i);
+        break;
+      }
+    }
+    if (k == out->count) {
+      keys[k] = ex.port_key;
+      out->masks[k] = (1u << i);
+      out->behaviors[k] = ex.behavior;
+      out->flavors[k] = ex.flavor;
+      g->ports[pid].srights++;
+      out->ports[k] = insert(pid, R_SEND);
+      out->count++;
+    }
+  }
+}
+
+void apply_exc(ExcAction* table, uint32_t mask, uint32_t new_id, uint64_t new_key,
+               int32_t behavior, int32_t flavor) {
+  if (!table) return;
+  for (uint32_t i = 1; i < kExcSlots; ++i) {
+    if (!(mask & (1u << i))) continue;
+    uint64_t old_key = table[i].port_key;
+    if (new_id) {
+      g->ports[new_id].srights++;
+      table[i] = {new_key, behavior, flavor};
+    } else {
+      table[i] = {};
+    }
+    if (old_key) drop_send(port_for_key(old_key));
+  }
+}
+
+}  // namespace
+
+int exception_ports_get(ExcTarget target, uint64_t target_id, uint32_t mask, ExceptionPorts* out) {
+  if (!out) return 4;
+  *out = {};
+  if (mask & 1u) return 4;
+  IpcHold h;
+  ExcAction* table = nullptr;
+  if (int kr = resolve_exc_table(target, target_id, false, &table)) return kr;
+  collect_exc(table, mask, out);
+  return 0;
+}
+
+int exception_ports_set(ExcTarget target, uint64_t target_id, uint32_t mask,
+                        uint32_t new_port_name, int32_t behavior, int32_t flavor) {
+  IpcHold h;
+  uint32_t new_id = 0;
+  uint64_t new_key = 0;
+  if (int kr = validate_exc_set(mask, new_port_name, behavior, &new_id, &new_key)) return kr;
+  ExcAction* table = nullptr;
+  if (int kr = resolve_exc_table(target, target_id, new_id != 0, &table)) return kr;
+  apply_exc(table, mask, new_id, new_key, behavior, flavor);
+  return 0;
+}
+
+int exception_ports_swap(ExcTarget target, uint64_t target_id, uint32_t mask,
+                         uint32_t new_port_name, int32_t behavior, int32_t flavor,
+                         ExceptionPorts* out) {
+  if (!out) return 4;
+  *out = {};
+  IpcHold h;
+  uint32_t new_id = 0;
+  uint64_t new_key = 0;
+  if (int kr = validate_exc_set(mask, new_port_name, behavior, &new_id, &new_key)) return kr;
+  ExcAction* table = nullptr;
+  if (int kr = resolve_exc_table(target, target_id, new_id != 0, &table)) return kr;
+  collect_exc(table, mask, out);
+  apply_exc(table, mask, new_id, new_key, behavior, flavor);
   return 0;
 }
 
