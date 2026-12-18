@@ -29,7 +29,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
-#include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 // Used only by the isolated stale-ticket child, before any helper can run.
@@ -1354,16 +1354,21 @@ static void qlimit_and_send_timeout() {
 
     // 2. Sequence change (EAGAIN) after deadline expiry must still time out without consuming MOVE_SEND.
     static uint32_t g_drain_port = 0;
+    static int g_wait_boundary_hits = 0;
     g_drain_port = dp;
+    g_wait_boundary_hits = 0;
     th_host.pending_sigs = 0;
     uint32_t mbits = 17 /*MOVE_SEND*/;
     memcpy(msg, &mbits, 4);
     sa.bits = mbits;
     sa.options = 1 | 0x10 /*MACH_SEND_TIMEOUT*/;
-    sa.timeout_ms = 5;
+    sa.timeout_ms = 40;
     sa.id = 0x5302;
-    idroid::g_sig_hook = [](ThreadHost*) {
-      struct timespec ts{0, 15000000};
+    threads::t_constrained_worker = true;
+    threads::g_blocking_enter = [](bool*) {
+      ++g_wait_boundary_hits;
+      threads::g_blocking_enter = nullptr;
+      struct timespec ts{0, 50000000};
       nanosleep(&ts, nullptr);
       uint8_t rcv[64 + 68] = {};
       trap::Ctx rctx{};
@@ -1374,7 +1379,12 @@ static void qlimit_and_send_timeout() {
       rb.rcv_name = g_drain_port;
       ipc::mach_msg(rctx, rb);
     };
-    check(ipc::mach_msg(sctx, sa) == ipc::MACH_SEND_TIMED_OUT,
+    const uint64_t expired_rc = ipc::mach_msg(sctx, sa);
+    threads::g_blocking_enter = nullptr;
+    threads::t_constrained_worker = false;
+    check(g_wait_boundary_hits == 1,
+          "wait_boundary: expired-deadline test entered shm::wait before dequeue");
+    check(expired_rc == ipc::MACH_SEND_TIMED_OUT,
           "wait_boundary: expired deadline with EAGAIN sequence change returns MACH_SEND_TIMED_OUT");
     check(th_host.location_wait == nullptr, "wait_boundary: location_wait cleared after expired retry");
     uint32_t refs = 0;
