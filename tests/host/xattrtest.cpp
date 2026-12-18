@@ -142,10 +142,10 @@ int main() {
   check((st.st_mode & 07777) == 0440 && st.st_uid == 501 && st.st_gid == 501,
         "apply_guest_mode restores 0440 and uid 501");
 
-  check(darwin::default_owner("/root/private/var/jb/usr/bin/dpkg", -1) == 0,
-        "/private/var/jb defaults to root (0)");
-  check(darwin::default_owner("/root/private/var/jb/var/mobile/Library", -1) == 501,
-        "/private/var/jb/var/mobile defaults to mobile (501)");
+  darwin::Owner jb = darwin::default_owner("/root/private/var/jb/usr/bin/dpkg", -1);
+  check(jb.uid == 0 && jb.gid == 0, "/private/var/jb defaults to root:wheel (0:0)");
+  jb = darwin::default_owner("/root/private/var/jb/var/mobile/Library", -1);
+  check(jb.uid == 501 && jb.gid == 501, "/private/var/jb/var/mobile defaults to mobile:mobile (501:501)");
 
   // Error handling for missing paths and invalid descriptors is preserved.
   check(darwin::set_owner(missing, -1, 0, 1, false) == darwin::ENOENT_, "set_owner ENOENT on missing path");
@@ -224,8 +224,90 @@ int main() {
   check(afd >= 0 && darwin::get_guest_crtime(nullptr, afd, true, &sec, &nsec) && sec == 1600000000,
         "creation time by descriptor alone under /Applications on macOS");
   if (afd >= 0) close(afd);
+
+  // A Mac user's home is the user's and their primary group's: darwin:staff (501:20), as fwprep
+  // provisions darwin and XNU reports it. That pair is the default, so it is never recorded;
+  // any other, 501:501 among them, is recorded and read back.
+  char users[512], home[512], doc_in_home[512], shared[512];
+  snprintf(users, sizeof users, "%s/Users", dir);
+  snprintf(home, sizeof home, "%s/Users/darwin", dir);
+  snprintf(doc_in_home, sizeof doc_in_home, "%s/Users/darwin/notes.txt", dir);
+  snprintf(shared, sizeof shared, "%s/Users/Shared", dir);
+  mkdir(users, 0755);
+  mkdir(home, 0750);
+  mkdir(shared, 01777);
+  close(open(doc_in_home, O_CREAT | O_RDWR, 0644));
+  auto owner_of = [](const char* path, int fd) {
+    struct stat s{};
+    if (fd >= 0 ? fstat(fd, &s) : lstat(path, &s)) return darwin::Owner{~0u, ~0u};
+    darwin::apply_guest_mode(s, fd >= 0 ? nullptr : path, fd, false);
+    return darwin::Owner{s.st_uid, s.st_gid};
+  };
+  auto recorded = [](const char* path) { return lgetxattr(path, "user.idroid.owner", nullptr, 0) >= 0; };
+  darwin::Owner o = owner_of(home, -1);
+  check(o.uid == 501 && o.gid == 20 && !recorded(home), "a Mac home folder defaults to darwin:staff (501:20)");
+  o = owner_of(doc_in_home, -1);
+  check(o.uid == 501 && o.gid == 20, "a file in a Mac home defaults to darwin:staff (501:20)");
+  int hdfd = open(home, O_RDONLY | O_DIRECTORY);
+  o = owner_of(nullptr, hdfd);
+  check(hdfd >= 0 && o.uid == 501 && o.gid == 20, "a Mac home folder by descriptor is darwin:staff (501:20)");
+  if (hdfd >= 0) close(hdfd);
+  int hffd = open(doc_in_home, O_RDONLY);
+  o = owner_of(nullptr, hffd);
+  check(hffd >= 0 && o.uid == 501 && o.gid == 20, "a file in a Mac home by descriptor is darwin:staff (501:20)");
+  o = darwin::default_owner(shared);
+  check(o.uid == 0 && o.gid == 0 && owner_of(shared, -1).gid == 0, "/Users/Shared stays root:wheel on macOS");
+  check(darwin::set_owner(doc_in_home, -1, 501, 20, false, true) == 0 && !recorded(doc_in_home),
+        "a new Mac file created as darwin:staff records no owner");
+  check(darwin::set_owner(doc_in_home, -1, 501, 501, false) == 0 && recorded(doc_in_home), "an explicit 501:501 is recorded on macOS");
+  o = owner_of(doc_in_home, -1);
+  check(o.uid == 501 && o.gid == 501, "an explicit 501:501 reads back by path on macOS");
+  o = owner_of(nullptr, hffd);
+  check(o.uid == 501 && o.gid == 501, "an explicit 501:501 reads back by descriptor on macOS");
+  check(darwin::set_owner(nullptr, hffd, 501, 20) == 0 && !recorded(doc_in_home),
+        "setting darwin:staff back by descriptor drops the record");
+  o = owner_of(doc_in_home, -1);
+  check(o.uid == 501 && o.gid == 20, "darwin:staff reads back without a record");
+  check(darwin::set_owner(home, -1, 501, 20, false) == 0 && !recorded(home),
+        "chown darwin:staff of a home with no record leaves none");
+  if (hffd >= 0) close(hffd);
+
   darwin::g_macos_ssv = false;
   check(!darwin::get_guest_crtime(app, -1, true, &sec, &nsec), "no creation time lookup under /Applications on iOS");
+
+  // iOS is unchanged: mobile's files are mobile:mobile (501:501), and that pair goes unrecorded.
+  char mobile[512], mobile_file[512];
+  snprintf(mobile, sizeof mobile, "%s/private", dir);
+  mkdir(mobile, 0755);
+  snprintf(mobile, sizeof mobile, "%s/private/var", dir);
+  mkdir(mobile, 0755);
+  snprintf(mobile, sizeof mobile, "%s/private/var/mobile", dir);
+  mkdir(mobile, 0755);
+  snprintf(mobile_file, sizeof mobile_file, "%s/private/var/mobile/m", dir);
+  close(open(mobile_file, O_CREAT | O_RDWR, 0644));
+  o = owner_of(mobile_file, -1);
+  check(o.uid == 501 && o.gid == 501, "iOS mobile's file defaults to mobile:mobile (501:501)");
+  int mfd = open(mobile_file, O_RDONLY);
+  o = owner_of(nullptr, mfd);
+  check(mfd >= 0 && o.uid == 501 && o.gid == 501, "iOS mobile's file by descriptor is mobile:mobile (501:501)");
+  if (mfd >= 0) close(mfd);
+  check(darwin::set_owner(mobile_file, -1, 501, 501, false) == 0 && !recorded(mobile_file),
+        "iOS mobile:mobile is the default and is not recorded");
+  check(darwin::set_owner(mobile_file, -1, 501, 20, false) == 0 && recorded(mobile_file) &&
+            owner_of(mobile_file, -1).gid == 20,
+        "iOS 501:20 is recorded and read back");
+  o = owner_of(doc_in_home, -1);
+  check(o.uid == 501 && o.gid == 501, "a /Users file outside a Mac guest keeps 501:501");
+  unlink(mobile_file);
+  rmdir(mobile);
+  snprintf(mobile, sizeof mobile, "%s/private/var", dir);
+  rmdir(mobile);
+  snprintf(mobile, sizeof mobile, "%s/private", dir);
+  rmdir(mobile);
+  unlink(doc_in_home);
+  rmdir(home);
+  rmdir(shared);
+  rmdir(users);
 
   int cfd = open(reg, O_CREAT | O_RDWR, 0644);
   int pfd = open(reg, O_PATH);
