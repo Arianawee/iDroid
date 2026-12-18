@@ -27,7 +27,7 @@ diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-run
 index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..1aa79f9602c983ef5c51de2814b06195da9d4849 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -3089,7 +3089,7 @@
+@@ -3089,7 +3089,7 @@ pub(crate) fn run(core: Arc<Core>) {
                  |state| &mut state.held,
                  HELD,
                  &mut held,
@@ -36,7 +36,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..1aa79f9602c983ef5c51de2814b06195
                  |_| true,
              );
              if let Some(((object, _), _)) = object {
-@@ -3114,7 +3114,7 @@
+@@ -3114,7 +3114,7 @@ pub(crate) fn run(core: Arc<Core>) {
                  |state| &mut state.owned,
                  OWNED,
                  &mut held,
@@ -45,7 +45,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..1aa79f9602c983ef5c51de2814b06195
                  |(memory, _)| {
                      let done = bound(&core, memory);
                      binding = !done;
-@@ -3289,14 +3289,15 @@
+@@ -3289,14 +3289,15 @@ const HELD: usize = 0;
  const OWNED: usize = 1;
  
  /// The oldest entry of a queue of memory given back, taken out where its [`Wait`] is over and
@@ -65,7 +65,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..1aa79f9602c983ef5c51de2814b06195
  /// oldest is a free in flight from the hold of the pool's lock that took it out ([`Freeing`]),
  /// which the entry taken out carries; one that goes back ends it with no free.
  fn ripe<'a, T>(
-@@ -3305,14 +3306,14 @@
+@@ -3305,14 +3306,14 @@ fn ripe<'a, T>(
      queue: fn(&mut State) -> &mut VecDeque<(T, Wait)>,
      slot: usize,
      held: &mut bool,
@@ -82,7 +82,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..1aa79f9602c983ef5c51de2814b06195
      core.pool.awaiting.store(true, Ordering::SeqCst);
      drop(state);
      // The device tests' gate for the releases' queue, where they set one.
-@@ -3322,6 +3323,17 @@
+@@ -3322,6 +3323,17 @@ fn ripe<'a, T>(
      }
      let over = wait.over(core) && ready(&item);
      let mut state = core.pool.lock();
@@ -113,7 +113,7 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..6b5cb485155dc2bf7b3f757591789a6a
  //!
  //! `llvm-as` assembles the fixtures; without it the tests skip visibly.
  
-@@ -372,3 +374,84 @@
+@@ -372,3 +374,84 @@ fn every_device_keeps_an_image_whose_views_mark_crossed_a_commit_under_reaching_
          );
      });
  }
@@ -199,10 +199,10 @@ index 7895ae5186f659e52f069900922fc6165e6bcb3e..6b5cb485155dc2bf7b3f757591789a6a
 +    });
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..b52945a9ce14b48717516ad85d87c86876979e2c 100644
+index 326b5755564ab8896096628d3e337a7f73f5c441..347428f2686a9109789eb26f9b39a83948832bb5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -517,6 +517,7 @@
+@@ -518,6 +518,7 @@ labels! {
      FramebuffersKept = "framebuffers_kept",
      FramebuffersPastBound = "framebuffers_past_bound",
      FreeWindowGiveBacks = "free_window_give_backs",
