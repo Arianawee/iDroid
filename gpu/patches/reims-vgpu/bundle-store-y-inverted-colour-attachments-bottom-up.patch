@@ -14,11 +14,11 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 ---
- guest/bundle/src/RgfxRotatedSurface.mm | 132 ++++++++++++++++++++++---
- 1 file changed, 117 insertions(+), 15 deletions(-)
+ guest/bundle/src/RgfxRotatedSurface.mm | 147 ++++++++++++++++++++++---
+ 1 file changed, 132 insertions(+), 15 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993364596a0 100644
+index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..033e4ba4e92973b0e5d431cfa2fad86f7ad92773 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -8,6 +8,9 @@
@@ -40,7 +40,7 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993
  	else
  		t = s;
  	return drawn.read(min(t, uint2(w - 1, h - 1)));
-@@ -168,37 +173,121 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
+@@ -168,37 +173,136 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
  	return state;
  }
  
@@ -134,15 +134,30 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993
 +	return invertedTexture(target, &kRgfxInvertedDrawn);
 +}
 +
-+// Fills `drawn` with `target` turned top down. A texture the client made without ShaderRead has
-+// no readable binding on the host, so it is first copied into one that has.
++static bool readable(id<MTLTexture> texture)
++{
++	return texture.usage == MTLTextureUsageUnknown ||
++	       (texture.usage & MTLTextureUsageShaderRead) != 0;
++}
++
++// Whether an inverted pass into `a`'s texture can be drawn apart: the texture it draws in, the
++// turn's pipeline, and for a Load of a texture made without ShaderRead, which has no readable
++// binding on the host, the readable copy it is first copied into. Else the pass draws into the
++// target as it was.
++static bool invertedReady(MTLRenderPassColorAttachmentDescriptor *a)
++{
++	id<MTLTexture> target = a.texture;
++	return invertedDrawn(target) != nil && turnPipeline(target.device, target.pixelFormat) != nil &&
++	       (a.loadAction != MTLLoadActionLoad || readable(target) ||
++	        invertedTexture(target, &kRgfxInvertedLoaded) != nil);
++}
++
++// Fills `drawn` with `target` turned top down (invertedReady).
 +static void loadInverted(id<RgfxTurnBuffer> buffer, id<MTLTexture> target, id<MTLTexture> drawn)
 +{
 +	id<MTLTexture> from = target;
-+	if (target.usage != MTLTextureUsageUnknown && (target.usage & MTLTextureUsageShaderRead) == 0) {
++	if (!readable(target)) {
 +		from = invertedTexture(target, &kRgfxInvertedLoaded);
-+		if (from == nil)
-+			return;
 +		id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
 +		blit.label = @"RGFX copy y-inverted target";
 +		[blit copyFromTexture:target toTexture:from];
@@ -168,13 +183,13 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993
 +		RgfxTexture *resolve = rotated ? turned(a.resolveTexture) : nil;
 +		id<MTLTexture> inverted = nil;
 +		if (colour == nil && a.texture.textureType == MTLTextureType2D && a.level == 0 &&
-+		    yInverted(a) && invertedDrawn(a.texture) != nil)
++		    yInverted(a) && invertedReady(a))
 +			inverted = a.texture;
 +		if (colour == nil && resolve == nil && inverted == nil)
  			continue;
  		if (draw == nil) {
  			draw = [pass copy];
-@@ -207,13 +296,18 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
+@@ -207,13 +311,18 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
  		// Snapshot only these attachments. The client may reuse the descriptor immediately
  		// and may still choose the store action on the encoder.
  		MTLRenderPassColorAttachmentDescriptor *store = (*stores).colorAttachments[i];
@@ -194,7 +209,7 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993
  		}
  		if (resolve != nil)
  			draw.colorAttachments[i].resolveTexture = resolve.rgfxRotatedTarget;
-@@ -227,8 +321,16 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
+@@ -227,8 +336,16 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
  		MTLRenderPassColorAttachmentDescriptor *a = stores.colorAttachments[i];
  		const MTLStoreAction action = a.storeAction;
  		const bool both = action == MTLStoreActionStoreAndMultisampleResolve;
