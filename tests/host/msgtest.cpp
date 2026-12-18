@@ -860,6 +860,183 @@ static bool stale_notification_ticket() {
   return waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
 }
 
+// Queue limits (MPO_QLIMIT / MACH_PORT_LIMITS_INFO) and MACH_SEND_TIMEOUT / blocking send wakes.
+static void qlimit_and_send_timeout() {
+  struct PortOptions {
+    uint32_t flags;
+    uint32_t qlimit;
+    uint64_t reserved[2];
+  };
+  auto send_once_or_send = [](uint32_t port, uint32_t disp, uint64_t options, uint64_t timeout_ms) {
+    uint8_t msg[24] = {};
+    uint32_t bits = disp;
+    uint32_t size = sizeof msg;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &size, 4);
+    memcpy(msg + 8, &port, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1 | options;
+    a.bits = bits;
+    a.send_size = size;
+    a.remote = port;
+    a.id = 0x5151;
+    a.timeout_ms = timeout_ms;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    return ipc::mach_msg(ctx, a);
+  };
+  auto recv_one = [](uint32_t port) {
+    uint8_t rcv[64 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs b{};
+    b.options = 2 | 0x100;
+    b.buf = reinterpret_cast<uint64_t>(rcv);
+    b.rcv_size = sizeof rcv;
+    b.rcv_name = port;
+    return ipc::mach_msg(ctx, b);
+  };
+
+  // Invalid MPO_QLIMIT (> 1024) fails before allocating any name or port.
+  {
+    PortOptions bad{};
+    bad.flags = 0x02;  // MPO_QLIMIT
+    bad.qlimit = 1025;
+    int kr = 0;
+    uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&bad), 0, &kr);
+    check(p == 0 && kr == 18 /*KERN_INVALID_VALUE*/, "port_construct rejects qlimit > 1024");
+  }
+
+  // Chromium WaitableEvent pattern: MPO_QLIMIT=1, MPO_INSERT_SEND_RIGHT, non-blocking send.
+  PortOptions opts{};
+  opts.flags = 0x02 | 0x10;  // MPO_QLIMIT | MPO_INSERT_SEND_RIGHT
+  opts.qlimit = 1;
+  int kr = 0;
+  uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&opts), 0x1234, &kr);
+  check(p != 0 && kr == 0, "port_construct with MPO_QLIMIT=1");
+
+  int32_t limits[1] = {-1};
+  uint32_t lcnt = 1;
+  check(ipc::port_get_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, reinterpret_cast<uint64_t>(limits),
+                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+            lcnt == 1 && limits[0] == 1,
+        "port_get_attributes(LIMITS_INFO) reports qlimit=1");
+  int32_t status[10] = {};
+  uint32_t scnt = 10;
+  check(ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(status),
+                                 reinterpret_cast<uint64_t>(&scnt)) == 0 &&
+            scnt == 10 && status[3] == 1,
+        "port_get_attributes(RECEIVE_STATUS) reports qlimit=1");
+
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: first non-blocking send succeeds");
+  uint32_t refs_before = 0;
+  check(ipc::port_get_refs(ipc::current_task(), p, 0 /*SEND*/, &refs_before) == 0 && refs_before == 1,
+        "qlimit=1: send right count before timed-out MOVE_SEND");
+  check(send_once_or_send(p, 17 /*MOVE_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=1: second non-blocking send returns MACH_SEND_TIMED_OUT");
+  uint32_t refs_after = 0;
+  check(ipc::port_get_refs(ipc::current_task(), p, 0 /*SEND*/, &refs_after) == 0 && refs_after == 1,
+        "qlimit=1: timed-out MOVE_SEND does not consume send right");
+
+  // Send-once always bypasses qlimit on XNU.
+  check(send_once_or_send(p, 21 /*MAKE_SEND_ONCE*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: MAKE_SEND_ONCE bypasses full queue");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(p) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: drain queued and send-once messages");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: send succeeds again after drain");
+
+  // Positive timeout on full queue times out cleanly.
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 20) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=1: positive MACH_SEND_TIMEOUT expires when full");
+
+  // port_set_attributes validation and raising qlimit to 2.
+  int32_t bad_ql = 1025;
+  check(ipc::port_set_attributes(p, 1, &bad_ql, 1) == 18 /*KERN_INVALID_VALUE*/,
+        "port_set_attributes rejects qlimit > 1024");
+  bad_ql = -1;
+  check(ipc::port_set_attributes(p, 1, &bad_ql, 1) == 18 /*KERN_INVALID_VALUE*/,
+        "port_set_attributes rejects negative qlimit");
+  check(ipc::port_set_attributes(0xDEADFFFFu, 1, &bad_ql, 1) == 15 /*KERN_INVALID_NAME*/,
+        "port_set_attributes rejects unknown name");
+  int32_t ql2 = 2;
+  check(ipc::port_set_attributes(p, 1, &ql2, 1) == 0, "port_set_attributes sets qlimit=2");
+  lcnt = 1;
+  check(ipc::port_get_attributes(p, 1, reinterpret_cast<uint64_t>(limits),
+                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+            limits[0] == 2,
+        "port_get_attributes reflects updated qlimit=2");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=2: second message fits");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=2: third message times out");
+
+  // Blocking sender wakes when receive frees a slot.
+  struct BlockSend {
+    uint32_t port;
+    std::atomic<bool> started{false};
+    std::atomic<uint64_t> result{UINT64_MAX};
+  } bs{p};
+  pthread_t th;
+  auto blocker = [](void* arg) -> void* {
+    BlockSend* s = static_cast<BlockSend*>(arg);
+    s->started.store(true, std::memory_order_release);
+    uint8_t msg[24] = {};
+    uint32_t bits = 19, size = sizeof msg;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &size, 4);
+    memcpy(msg + 8, &s->port, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1;
+    a.bits = bits;
+    a.send_size = size;
+    a.remote = s->port;
+    a.id = 0x5252;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    s->result.store(ipc::mach_msg(ctx, a), std::memory_order_release);
+    return nullptr;
+  };
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (receive wake)");
+  while (!bs.started.load(std::memory_order_acquire)) sched_yield();
+  struct timespec nap{0, 15000000};  // 15 ms so sender enters shm::wait
+  nanosleep(&nap, nullptr);
+  check(bs.result.load(std::memory_order_acquire) == UINT64_MAX, "qlimit: sender blocks while full");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS, "qlimit: receive one frees slot");
+  pthread_join(th, nullptr);
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: blocked sender completes after receive");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(p) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: drain remaining two messages");
+
+  // Blocking sender wakes when port_set_attributes raises qlimit.
+  check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS &&
+            send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=2: refill before raise test");
+  bs.started.store(false);
+  bs.result.store(UINT64_MAX);
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (raise wake)");
+  while (!bs.started.load(std::memory_order_acquire)) sched_yield();
+  nanosleep(&nap, nullptr);
+  int32_t ql3 = 3;
+  check(ipc::port_set_attributes(p, 1, &ql3, 1) == 0, "qlimit: raise to 3 wakes blocked sender");
+  pthread_join(th, nullptr);
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: blocked sender completes after qlimit raise");
+
+  // Blocking sender wakes with MACH_SEND_INVALID_DEST when receive right is destroyed.
+  bs.started.store(false);
+  bs.result.store(UINT64_MAX);
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (destroy wake)");
+  while (!bs.started.load(std::memory_order_acquire)) sched_yield();
+  nanosleep(&nap, nullptr);
+  check(ipc::port_destruct(p, 0, 0) == 0, "qlimit: port_destruct while sender blocked");
+  pthread_join(th, nullptr);
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_SEND_INVALID_DEST,
+        "qlimit: blocked sender gets MACH_SEND_INVALID_DEST on destroy");
+  check(ipc::port_deallocate(p) == 0, "qlimit: deallocate remaining dead name");
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--bootstrap-lifecycle-only")) {
     shm::init();
@@ -2975,6 +3152,8 @@ int main(int argc, char** argv) {
     ipc::port_deallocate(a.remote);
     ipc::port_destruct(a.local, 0, 0);
   }
+
+  qlimit_and_send_timeout();
 
   // A full name space or a full port table is an error for the caller, not the end of the process.
   {
