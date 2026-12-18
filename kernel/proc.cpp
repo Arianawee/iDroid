@@ -144,6 +144,7 @@ struct Proc {
   bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
+  int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
   int32_t ppid;
   int parent_slot;  // verify ppid under the process lock in case the slot was reused
@@ -383,6 +384,32 @@ Proc* by_pid(int32_t pid) {
   for (auto& p : g->procs)
     if (p.used && p.pid == pid) return &p;
   return nullptr;
+}
+
+// Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
+constexpr int32_t kKilledByJetsam = -1;
+
+// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
+// and records the sender first, so the parent that finds the process dead (poll_children)
+// names who ended it instead of an unknown host signal: launchd's proc_terminate and
+// RunningBoard's terminate_with_payload end processes this way, as Android's own kills
+// (its low memory killer, a vendor's process manager) cannot be told apart from without it.
+// A refused kill takes the record back. Returns ::kill's result, errno kept. g->lock not held.
+static int sigkill_from(int32_t gpid, pid_t hpid, int32_t sender) {
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && !p->exited) p->killed_by = sender;
+  }
+  if (::kill(hpid, SIGKILL) == 0) return 0;
+  const int err = errno;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && p->killed_by == sender) p->killed_by = 0;
+  }
+  errno = err;
+  return -1;
 }
 
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
@@ -1552,7 +1579,7 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
@@ -1821,10 +1848,19 @@ static bool poll_children(bool* exiting = nullptr) {
       p.readers_stopped = true;
       if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
-        // exits are reported by the process itself).
-        if (!p.exit_reported && !p.auto_collect)
-          logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-               si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        // exits are reported by the process itself). One a guest sent (sigkill_from) names its
+        // sender; jetsam's said so as it shed it; any other is Android's or unknown.
+        const bool signaled = si.si_code != CLD_EXITED;
+        if (!p.exit_reported && !p.auto_collect) {
+          if (signaled && p.killed_by > 0) {
+            const Proc* sender = by_pid(p.killed_by);
+            logf("ikernel: pid %d (%s, host %d) ended by pid %d (%s): signal %d", p.pid, p.path,
+                 kids[i].host, p.killed_by, sender ? sender->comm : "gone", si.si_status);
+          } else if (!(signaled && p.killed_by == kKilledByJetsam)) {
+            logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+                 signaled ? "host signal" : "exit status", si.si_status);
+          }
+        }
         // A guest abort reports SIGABRT before the host calls _exit(134).
         // Only a real host signal supersedes an already reported guest status.
         if (!gone && si.si_code != CLD_EXITED)
@@ -3315,7 +3351,7 @@ int terminate_process(int32_t gpid) {
     if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
     hpid = p->host_pid;
   }
-  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
+  if (sigkill_from(gpid, hpid, self().pid) != 0) return d::err(errno);
   wake_after_kill(gpid, hpid);
   return 0;
 }
@@ -3338,6 +3374,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
     pid_t targets[kMaxProcs];
+    int32_t target_gpids[kMaxProcs];
     int32_t gpids[kMaxProcs];
     int ntargets = 0, nposts = 0;
     {
@@ -3355,6 +3392,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
             !guest_signal_is_caught(dsig))
           continue;
         targets[ntargets] = p.host_pid;
+        target_gpids[ntargets] = p.pid;
         ++ntargets;
       }
     }
@@ -3367,7 +3405,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
-      if (::kill(targets[i], sig) == 0) ++sent;
+      const int r = sig == SIGKILL ? sigkill_from(target_gpids[i], targets[i], self().pid)
+                                   : ::kill(targets[i], sig);
+      if (r == 0) ++sent;
       else last_err = errno;
     }
     if (sent == 0 && last_err) return trap::Sys::fail(d::err(last_err));
@@ -3397,7 +3437,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
-  if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+    return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
 }
