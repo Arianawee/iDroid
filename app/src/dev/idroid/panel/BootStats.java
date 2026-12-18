@@ -54,8 +54,7 @@ final class BootStats {
     // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
     static int optionWidth(String arg) {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
-                || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
-                || "--dynamic-island".equals(arg) ? 1 : 2;
+                || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */

@@ -710,7 +710,7 @@ public final class SettingsActivity extends Activity {
     private int targetRes(String title) {
         int[] candidates = {
                 R.string.settings_theme, R.string.settings_refresh, R.string.settings_gpu_driver,
-                R.string.settings_turnip_mode,
+                R.string.settings_turnip_mode, R.string.settings_dynamic_island,
                 R.string.settings_language_app, R.string.settings_language_guest
         };
         for (int res : candidates) {
@@ -927,8 +927,17 @@ public final class SettingsActivity extends Activity {
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.settings_dynamic_island,
-                    "dynamic island notch cutout live activity 灵动岛 刘海 遮挡 实时活动", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
+                    "dynamic island notch cutout live activity 灵动岛 刘海 遮挡 实时活动 "
+                            + searchTranslations(R.string.settings_dynamic_island_off,
+                                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            String islandTitle = getString(R.string.settings_dynamic_island);
+            for (int islandRes : new int[] {R.string.settings_dynamic_island_off,
+                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always}) {
+                indexOption(getString(islandRes), Page.DISPLAY, islandTitle,
+                        "dynamic island notch " + searchTranslations(islandRes),
+                        R.drawable.ic_ui_home_display, indigo);
+            }
             indexSetting(R.string.panel_guest,
                     "guest brightness dim 客户 访客 调光", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1399,10 +1408,22 @@ public final class SettingsActivity extends Activity {
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
             android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
-            ui.switchRow(group(null), getString(R.string.settings_dynamic_island),
-                    getString(R.string.settings_dynamic_island_detail),
-                    panelPrefs.getBoolean(Kernel.DYNAMIC_ISLAND, false),
-                    (button, checked) -> panelPrefs.edit().putBoolean(Kernel.DYNAMIC_ISLAND, checked).apply());
+            String islandLabel = getString(R.string.settings_dynamic_island);
+            String[] islands = {getString(R.string.settings_dynamic_island_off),
+                    getString(R.string.settings_dynamic_island_activities),
+                    getString(R.string.settings_dynamic_island_always)};
+            String[] islandModes = {"off", "activities", "always"};
+            int islandNow = Math.max(0, java.util.Arrays.asList(islandModes)
+                    .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "off")));
+            LinearLayout islandGroup = group(null);
+            row(islandGroup, islandLabel, islands[islandNow], v -> {
+                ui.choose(islandLabel, islands, islandNow, which -> {
+                    if (which == islandNow) return;
+                    panelPrefs.edit().putString(Kernel.DYNAMIC_ISLAND, islandModes[which]).apply();
+                    render();
+                });
+            });
+            ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);
