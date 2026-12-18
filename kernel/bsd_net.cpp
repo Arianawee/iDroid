@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -3417,6 +3418,7 @@ std::mutex g_necp_lock;
 std::vector<NecpDescriptor> g_necp;
 std::atomic<bool> g_has_necp{false};
 int g_route_source = -1;
+bool g_retry_route_watch = false;  // optional: started without network-v4
 bool g_poll_route_reads = false;  // guarded by g_necp_lock
 
 NecpDescriptor* necp_descriptor(int fd) {
@@ -3518,13 +3520,26 @@ void start_route_watch() {
   // on-read fallback for its lifetime, including later snapshot withdrawals.
   g_poll_route_reads = access((home + "/network-v4").c_str(), F_OK) != 0;
   if (!g_poll_route_reads || access((home + "/network-dns").c_str(), F_OK) == 0) {
+    // The timer and its lazy epoll descriptor take priority over a retry watch.
+    if (g_poll_route_reads) kevent::watch_network(-1);
     fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    // Leave one descriptor for the live UDP source probe.
+    if (fd >= 0 && g_poll_route_reads) {
+      int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (spare < 0) {
+        close(fd);
+        fd = -1;
+      } else close(spare);
+    }
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
     }
   }
-  if (kevent::watch_network(fd)) g_route_source = fd;
+  if (kevent::watch_network(fd)) {
+    g_route_source = fd;
+    g_retry_route_watch = g_poll_route_reads && fd >= 0;
+  }
   else {
     if (fd >= 0) close(fd);
     ILOG(kMissing, "necp: cannot watch network changes");
@@ -3552,6 +3567,14 @@ bool g_route_seen_up = false;      // guarded by g_necp_lock
 
 void refresh_route() {
   auto route = network_route();
+  // A later open can consume the probe's last slot. Only the optional
+  // retry watch yields; resample before applying the existing route grace.
+  if (!route.addr && g_retry_route_watch && g_route_source >= 0 && (errno == EMFILE || errno == ENFILE)) {
+    close(g_route_source);
+    g_route_source = -1;
+    g_retry_route_watch = false;
+    route = network_route();
+  }
   const uint64_t now = commpage::absolute_time();
   if (route.addr) {
     g_route_seen_up = true;
@@ -4039,6 +4062,7 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
+  bluetooth::audio::closed(fd);
   set_inert_ctl(fd, false);
   ctl_close(fd);
   meta_close(fd);
@@ -4301,6 +4325,8 @@ Sys resolve4(const uint64_t* a) {
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
+  if (n >= B___nexus_open && n <= B___channel_set_opt)
+    return bluetooth::audio::call(g_exe_path, n, a, out);
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;

@@ -10,7 +10,7 @@ Reject more than one slice before creating the Vulkan view.
 
 All seven view device tests passed on Mesa KosmicKrisp on an M5,
 including the one-layer array and a nonzero base layer. No validation
-layer. RUNTIME_VERSION 2631.
+layer. RUNTIME_VERSION 2634.
 
 iDroid: #2961
 
@@ -25,10 +25,10 @@ Signed-off-by: Lancy <i@lancy.me>
  5 files changed, 84 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 167cafb99a4f90ca7b0c54d9e3c1d11bc16da8d0..5196a90cccc2539d82914a597c06b47385d4be9e 100644
+index 7b64e1cb9c037674444030fa92d8f45f079daa68..9cbd2207ad651bba035c2b7a507cba3db1e5ccfe 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -2930,7 +2930,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -2935,7 +2935,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
    view of a texture over a buffer names the parent's bytes in it; its hazards are its parent's. Built:
    the parent's own pixel format, over every slice in the parent's type, a slice subrange of a 1D
    or 2D array or of a cube array's cubes, a 2D texture as a 2D array of its one slice, one slice
@@ -38,17 +38,17 @@ index 167cafb99a4f90ca7b0c54d9e3c1d11bc16da8d0..5196a90cccc2539d82914a597c06b473
    cube, each over any level subrange; a view of a view is a view of the first parent. Refused, as
    Metal's validation
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 326b5755564ab8896096628d3e337a7f73f5c441..4e09959772a86237e8bc1ff533765ae801d95459 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..7319eb95f5bae7cc0d3e8a21724d02a804a660f4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -1051,6 +1051,7 @@ labels! {
+@@ -1064,6 +1064,7 @@ labels! {
      TextureFactsLinearAlignment = "texture_facts_linear_alignment",
      TextureFactsPastCap = "texture_facts_past_cap",
      TextureFactsSweep = "texture_facts_sweep",
 +    TextureViewsOfLines = "texture_views_of_lines",
      TextureViews = "texture_views",
      TextureViewsOfCubes = "texture_views_of_cubes",
-     TwoPlaneHandleEdge = "two_plane_handle_edge",
+     TwoPlaneFourColorFetch = "two_plane_four_color_fetch",
 diff --git a/crates/metal2vulkan-runtime/src/tests/view.rs b/crates/metal2vulkan-runtime/src/tests/view.rs
 index 8418406dbdc1d9132b4692a0393e4c4847e562e8..ca37d640637727c2a2a53ff316df87aa3143820b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/view.rs
@@ -135,10 +135,10 @@ index 8418406dbdc1d9132b4692a0393e4c4847e562e8..ca37d640637727c2a2a53ff316df87aa
      fn every_device_views_levels_and_slices_of_a_texture() {
          each_device(Label::TextureViews, |name, _, device| {
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2e9a385b0 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c82733e9aa197b2888b381eaf5716d9c0f5e5a10 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7066,7 +7066,8 @@ impl Texture {
+@@ -7255,7 +7255,8 @@ impl Texture {
      /// writes through either reach the same bytes, as Metal's do.
      ///
      /// Built: the texture's own pixel format or another its image lists, over every slice in the
@@ -148,7 +148,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2
      /// texture as a 2D array of its one slice, one slice of a 2D array as a 2D texture, a cube's or
      /// a cube array's faces as a 2D texture (one face) or a 2D array (any faces), six of a cube
      /// array's faces as a cube, a cube as a cube array of one cube, and six slices of a square 2D
-@@ -7343,7 +7344,7 @@ impl Texture {
+@@ -7532,7 +7533,7 @@ impl Texture {
              !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
          let every_slice = slice_count == self::slices(p);
          let fits = match texture_type {
@@ -157,7 +157,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2
              T::Cube => slice_count == 6,
              T::CubeArray => slice_count.is_multiple_of(6),
              _ => true,
-@@ -7354,9 +7355,9 @@ impl Texture {
+@@ -7543,9 +7544,9 @@ impl Texture {
                  slice_count,
              }));
          }
@@ -170,7 +170,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2
          // 2D texture, a 2D array of its layers, a cube of six of them or a cube array of a multiple
          // of six (`imageCubeArray`, in the floor), and any image as a 2D array of one layer, with
          // no query, so each is one form on every device.
-@@ -7367,6 +7368,7 @@ impl Texture {
+@@ -7556,6 +7557,7 @@ impl Texture {
                      return gap(TextureViewKind::Slices);
                  }
              }
@@ -179,15 +179,15 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0370251dfac2e4fd04053d2e0e9403b2
              (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
              (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 2779185f71a391c918967093af505d4779ac20e7..f0ae829bf611126dd21866b8f7edbc8562271de7 100644
+index 0c946563ba82eeb5af50c12c2e3fe4ddeab3ec10..206ba7245e1575609063d1ef7f4b7934222cfb55 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2630;
-+pub const RUNTIME_VERSION: u32 = 2631;
+-pub const RUNTIME_VERSION: u32 = 2633;
++pub const RUNTIME_VERSION: u32 = 2634;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
