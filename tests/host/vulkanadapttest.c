@@ -350,6 +350,54 @@ int main(void) {
     assert(verified_arm_int64_driver(&other_vendor) == 0);
     puts("Vulkan adapter: verified ARM int64 driver filter passed");
 
+    VkPhysicalDeviceProperties ok_maleoon = {.vendorID = 0x19e5, .driverVersion = 0xfc9172c4u};
+    strcpy(ok_maleoon.deviceName, "Maleoon 920");
+    assert(verified_maleoon_driver(&ok_maleoon) == 1);
+    VkPhysicalDeviceProperties other_m_gpu = ok_maleoon;
+    strcpy(other_m_gpu.deviceName, "Maleoon 910");
+    assert(verified_maleoon_driver(&other_m_gpu) == 0);
+    VkPhysicalDeviceProperties other_m_drv = ok_maleoon;
+    other_m_drv.driverVersion = 0xfc9172c5u;
+    assert(verified_maleoon_driver(&other_m_drv) == 0);
+    VkPhysicalDeviceProperties other_m_vendor = ok_maleoon;
+    other_m_vendor.vendorID = 0x13B5;
+    assert(verified_maleoon_driver(&other_m_vendor) == 0);
+
+    // Maleoon SPIR-V *ArrayDynamicIndexing capability strip: removes caps 28..31 only in the
+    // capability section, preserves other caps and module body, and returns NULL when unneeded.
+    {
+        const uint32_t clean_spv[] = {
+            0x07230203u, 0x00010500u, 0, 10, 0,
+            (2u << 16) | 17u, 1u,   // OpCapability Shader
+            (2u << 16) | 17u, 11u,  // OpCapability Int64
+            (3u << 16) | 14u, 0u, 1u, // OpMemoryModel Logical GLSL450
+        };
+        size_t out_n = 0;
+        assert(strip_dyn_index_caps_spirv(clean_spv, sizeof clean_spv / 4, &out_n) == NULL);
+
+        const uint32_t dirty_spv[] = {
+            0x07230203u, 0x00010500u, 0, 10, 0,
+            (2u << 16) | 17u, 1u,   // OpCapability Shader (keep)
+            (2u << 16) | 17u, 28u,  // UniformBufferArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 29u,  // SampledImageArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 11u,  // Int64 (keep)
+            (2u << 16) | 17u, 30u,  // StorageBufferArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 31u,  // StorageImageArrayDynamicIndexing (strip)
+            (3u << 16) | 14u, 0u, 1u, // OpMemoryModel
+            // Body word that happens to look like OpCapability 28 must stay untouched.
+            (2u << 16) | 17u, 28u,
+        };
+        uint32_t* stripped = strip_dyn_index_caps_spirv(dirty_spv, sizeof dirty_spv / 4, &out_n);
+        assert(stripped != NULL);
+        assert(out_n == sizeof dirty_spv / 4 - 8);
+        assert(stripped[5] == ((2u << 16) | 17u) && stripped[6] == 1u);
+        assert(stripped[7] == ((2u << 16) | 17u) && stripped[8] == 11u);
+        assert(stripped[9] == ((3u << 16) | 14u));
+        assert(stripped[12] == ((2u << 16) | 17u) && stripped[13] == 28u);
+        free(stripped);
+    }
+    puts("Vulkan adapter: Maleoon 920 driver filter and SPIR-V cap strip passed");
+
     // Deferred pipeline compilation failure: suppress draws and propagate via EndCommandBuffer.
     {
         Device fdev = {
