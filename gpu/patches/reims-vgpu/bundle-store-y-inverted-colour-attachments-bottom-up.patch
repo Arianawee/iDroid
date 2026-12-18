@@ -14,11 +14,11 @@ Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 ---
- guest/bundle/src/RgfxRotatedSurface.mm | 103 +++++++++++++++++++++----
- 1 file changed, 88 insertions(+), 15 deletions(-)
+ guest/bundle/src/RgfxRotatedSurface.mm | 132 ++++++++++++++++++++++---
+ 1 file changed, 117 insertions(+), 15 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
-index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341db4a49cb 100644
+index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..40aac0d1ae0f8034c3b0b782aad29993364596a0 100644
 --- a/guest/bundle/src/RgfxRotatedSurface.mm
 +++ b/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -8,6 +8,9 @@
@@ -40,7 +40,7 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341
  	else
  		t = s;
  	return drawn.read(min(t, uint2(w - 1, h - 1)));
-@@ -168,37 +173,92 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
+@@ -168,37 +173,121 @@ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFor
  	return state;
  }
  
@@ -93,13 +93,18 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341
 +	       ((BOOL (*)(id, SEL))objc_msgSend)(a, sel);
 +}
 +
-+// The texture an inverted pass draws in instead of `target`: Private, of its shape, made once.
-+static const char kRgfxInvertedDrawn = 0;
-+static id<MTLTexture> invertedDrawn(id<MTLTexture> target)
++// Private textures of `target`'s shape, made once each under one lock, so a texture once
++// attached is the one every later pass finds: the one an inverted pass draws in instead of
++// `target`, and the readable copy a Load flips from where `target` is not shader-readable.
++static char kRgfxInvertedDrawn;
++static char kRgfxInvertedLoaded;
++static id<MTLTexture> invertedTexture(id<MTLTexture> target, const char *key)
 +{
-+	id<MTLTexture> drawn = objc_getAssociatedObject(target, &kRgfxInvertedDrawn);
-+	if (drawn != nil)
-+		return drawn;
++	static std::mutex lock;
++	std::lock_guard<std::mutex> hold(lock);
++	id<MTLTexture> texture = objc_getAssociatedObject(target, key);
++	if (texture != nil)
++		return texture;
 +	MTLTextureDescriptor *d =
 +	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
 +	                                                       width:target.width
@@ -107,19 +112,43 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341
 +	                                                   mipmapped:NO];
 +	d.storageMode = MTLStorageModePrivate;
 +	d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-+	drawn = [target.device newTextureWithDescriptor:d];
-+	if (drawn == nil) {
++	texture = [target.device newTextureWithDescriptor:d];
++	if (texture == nil) {
 +		rgfxLogLine(@"RGFX: no texture of %lux%lu to draw a y-inverted pass in",
 +		            (unsigned long)target.width, (unsigned long)target.height);
 +		return nil;
 +	}
-+	objc_setAssociatedObject(target, &kRgfxInvertedDrawn, drawn, OBJC_ASSOCIATION_RETAIN);
-+	static std::atomic<bool> said{false};
-+	if (!said.exchange(true))
++	objc_setAssociatedObject(target, key, texture, OBJC_ASSOCIATION_RETAIN);
++	static bool said;
++	if (!said) {
++		said = true;
 +		rgfxLogLine(@"RGFX: a y-inverted pass into a %lux%lu texture: drawn apart and stored "
 +		            @"bottom up",
 +		            (unsigned long)target.width, (unsigned long)target.height);
-+	return drawn;
++	}
++	return texture;
++}
++
++static id<MTLTexture> invertedDrawn(id<MTLTexture> target)
++{
++	return invertedTexture(target, &kRgfxInvertedDrawn);
++}
++
++// Fills `drawn` with `target` turned top down. A texture the client made without ShaderRead has
++// no readable binding on the host, so it is first copied into one that has.
++static void loadInverted(id<RgfxTurnBuffer> buffer, id<MTLTexture> target, id<MTLTexture> drawn)
++{
++	id<MTLTexture> from = target;
++	if (target.usage != MTLTextureUsageUnknown && (target.usage & MTLTextureUsageShaderRead) == 0) {
++		from = invertedTexture(target, &kRgfxInvertedLoaded);
++		if (from == nil)
++			return;
++		id<MTLBlitCommandEncoder> blit = [buffer blitCommandEncoder];
++		blit.label = @"RGFX copy y-inverted target";
++		[blit copyFromTexture:target toTexture:from];
++		[blit endEncoding];
++	}
++	turnInto(buffer, from, drawn, 4, @"RGFX load y-inverted target");
 +}
 +
  MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *pass,
@@ -145,7 +174,7 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341
  			continue;
  		if (draw == nil) {
  			draw = [pass copy];
-@@ -207,13 +267,18 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
+@@ -207,13 +296,18 @@ MTLRenderPassDescriptor *rgfxRotatedPrepare(id<RgfxTurnBuffer> buffer, MTLRender
  		// Snapshot only these attachments. The client may reuse the descriptor immediately
  		// and may still choose the store action on the encoder.
  		MTLRenderPassColorAttachmentDescriptor *store = (*stores).colorAttachments[i];
@@ -160,12 +189,12 @@ index ecb4fe95e46c284e2101c2ee116edcc09a286b9a..67a9a5869e50e8933042a64fc2124341
 +		} else if (inverted != nil) {
 +			id<MTLTexture> drawn = invertedDrawn(inverted);
 +			if (a.loadAction == MTLLoadActionLoad)
-+				turnInto(buffer, inverted, drawn, 4, @"RGFX load y-inverted target");
++				loadInverted(buffer, inverted, drawn);
 +			draw.colorAttachments[i].texture = drawn;
  		}
  		if (resolve != nil)
  			draw.colorAttachments[i].resolveTexture = resolve.rgfxRotatedTarget;
-@@ -227,8 +292,16 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
+@@ -227,8 +321,16 @@ void rgfxRotatedStore(id<RgfxTurnBuffer> buffer, MTLRenderPassDescriptor *stores
  		MTLRenderPassColorAttachmentDescriptor *a = stores.colorAttachments[i];
  		const MTLStoreAction action = a.storeAction;
  		const bool both = action == MTLStoreActionStoreAndMultisampleResolve;
