@@ -218,7 +218,8 @@ static void arena_free(Block* a) {
 typedef struct Instance {
     VkInstance handle;
     PFN_vkGetInstanceProcAddr gipa;
-    int has_adapted;  // -1: unprobed, 0: no adapted physical device, 1: has adapted device
+    int has_adapted;       // -1: unprobed, 0: no adapted physical device, 1: has adapted device
+    int has_maleoon_caps;  // 1 if a verified Maleoon 920 physical device is present on this instance
     PFN_vkDestroyInstance DestroyInstance;
     PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
@@ -1889,17 +1890,71 @@ static uint32_t* rewrite_spirv(const uint32_t* in, size_t words, size_t* out_wor
     return out;
 }
 
+static inline int is_dyn_index_cap(uint32_t cap) {
+    // 28=UniformBufferArrayDynamicIndexing, 29=SampledImageArrayDynamicIndexing,
+    // 30=StorageBufferArrayDynamicIndexing, 31=StorageImageArrayDynamicIndexing
+    return cap >= 28 && cap <= 31;
+}
+
+// Strip OpCapability *ArrayDynamicIndexing (28..31) from the SPIR-V capability section.
+// Returns a newly allocated buffer and its word count, or NULL if no stripping is needed.
+static uint32_t* strip_dyn_index_caps_spirv(const uint32_t* src, size_t nwords, size_t* out_words) {
+    if (!src || nwords < 5 || src[0] != 0x07230203u) return NULL;
+    int has_bad = 0;
+    for (size_t i = 5; i < nwords; ) {
+        uint32_t wc = src[i] >> 16;
+        uint32_t op = src[i] & 0xffff;
+        if (wc == 0 || i + wc > nwords) return NULL;
+        if (op == 17 && wc == 2 && is_dyn_index_cap(src[i + 1])) {
+            has_bad = 1;
+            break;
+        }
+        // Capabilities appear only at the top of the module (before OpExtension/OpMemoryModel).
+        if (op != 17) break;
+        i += wc;
+    }
+    if (!has_bad) return NULL;
+    uint32_t* dst = malloc(nwords * 4);
+    if (!dst) return NULL;
+    memcpy(dst, src, 20);
+    size_t o = 5, i = 5;
+    while (i < nwords) {
+        uint32_t wc = src[i] >> 16;
+        uint32_t op = src[i] & 0xffff;
+        if (wc == 0 || i + wc > nwords) break;
+        if (op != 17) break;
+        if (wc == 2 && is_dyn_index_cap(src[i + 1])) {
+            i += wc;
+            continue;
+        }
+        memcpy(dst + o, src + i, wc * 4);
+        o += wc;
+        i += wc;
+    }
+    if (i < nwords) {
+        memcpy(dst + o, src + i, (nwords - i) * 4);
+        o += nwords - i;
+    }
+    *out_words = o;
+    return dst;
+}
+
 static VkResult VKAPI_CALL CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo* info,
                                               const VkAllocationCallbacks* a, VkShaderModule* out) {
     Device* d = device_of(dev);
     size_t words = 0;
-    uint32_t* code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
+    uint32_t* code = NULL;
+    if (d->physical->adapted) {
+        code = rewrite_spirv(info->pCode, info->codeSize / 4, &words, d->workgroup_zero);
+    } else if (d->physical->strip_dyn_index_caps && info && info->pCode && (info->codeSize & 3) == 0) {
+        code = strip_dyn_index_caps_spirv(info->pCode, info->codeSize / 4, &words);
+    }
     if (!code) return d->CreateShaderModule(dev, info, a, out);
     VkShaderModuleCreateInfo c = *info;
     c.pCode = code;
     c.codeSize = words * 4;
     VkResult r = d->CreateShaderModule(dev, &c, a, out);
-    if (r != VK_SUCCESS) say("a shader as SPIR-V 1.4: vkCreateShaderModule %d", r);
+    if (r != VK_SUCCESS && d->physical->adapted) say("a shader as SPIR-V 1.4: vkCreateShaderModule %d", r);
     free(code);
     return r;
 }
@@ -1977,6 +2032,7 @@ static Physical* learn_physical(Instance* in, VkPhysicalDevice pd) {
     }
     if (maleoon) {
         p->strip_dyn_index_caps = 1;
+        __atomic_store_n(&in->has_maleoon_caps, 1, __ATOMIC_RELEASE);
         say("SPIR-V *ArrayDynamicIndexing capability strip active for %s driver 0x%x",
             props.deviceName, props.driverVersion);
     }
@@ -2455,73 +2511,6 @@ static PFN_vkVoidFunction driver_fn(Device* d, const char* name) {
     return NULL;
 }
 
-static inline int is_dyn_index_cap(uint32_t cap) {
-    // 28=UniformBufferArrayDynamicIndexing, 29=SampledImageArrayDynamicIndexing,
-    // 30=StorageBufferArrayDynamicIndexing, 31=StorageImageArrayDynamicIndexing
-    return cap >= 28 && cap <= 31;
-}
-
-// Strip OpCapability *ArrayDynamicIndexing (28..31) from the SPIR-V capability section.
-// Returns a newly allocated buffer and its word count, or NULL if no stripping is needed.
-static uint32_t* strip_dyn_index_caps_spirv(const uint32_t* src, size_t nwords, size_t* out_words) {
-    if (!src || nwords < 5 || src[0] != 0x07230203u) return NULL;
-    int has_bad = 0;
-    for (size_t i = 5; i < nwords; ) {
-        uint32_t wc = src[i] >> 16;
-        uint32_t op = src[i] & 0xffff;
-        if (wc == 0 || i + wc > nwords) return NULL;
-        if (op == 17 && wc == 2 && is_dyn_index_cap(src[i + 1])) {
-            has_bad = 1;
-            break;
-        }
-        // Capabilities appear only at the top of the module (before OpExtension/OpMemoryModel).
-        if (op != 17) break;
-        i += wc;
-    }
-    if (!has_bad) return NULL;
-    uint32_t* dst = malloc(nwords * 4);
-    if (!dst) return NULL;
-    memcpy(dst, src, 20);
-    size_t o = 5, i = 5;
-    while (i < nwords) {
-        uint32_t wc = src[i] >> 16;
-        uint32_t op = src[i] & 0xffff;
-        if (wc == 0 || i + wc > nwords) break;
-        if (op != 17) break;
-        if (wc == 2 && is_dyn_index_cap(src[i + 1])) {
-            i += wc;
-            continue;
-        }
-        memcpy(dst + o, src + i, wc * 4);
-        o += wc;
-        i += wc;
-    }
-    if (i < nwords) {
-        memcpy(dst + o, src + i, (nwords - i) * 4);
-        o += nwords - i;
-    }
-    *out_words = o;
-    return dst;
-}
-
-static VkResult VKAPI_CALL maleoon_CreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo* info,
-                                                      const VkAllocationCallbacks* a, VkShaderModule* out) {
-    Device* d = device_of(dev);
-    if (info && info->pCode && (info->codeSize & 3) == 0) {
-        size_t words = 0;
-        uint32_t* dst = strip_dyn_index_caps_spirv(info->pCode, info->codeSize / 4, &words);
-        if (dst) {
-            VkShaderModuleCreateInfo c = *info;
-            c.pCode = dst;
-            c.codeSize = words * 4;
-            VkResult r = d->CreateShaderModule(dev, &c, a, out);
-            free(dst);
-            return r;
-        }
-    }
-    return d->CreateShaderModule(dev, info, a, out);
-}
-
 static PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice dev, const char* name) {
     Device* d = device_of(dev);
     if (!d) return NULL;
@@ -2529,7 +2518,7 @@ static PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice dev, const char*
         for (size_t i = 0; i < sizeof device_entries / sizeof *device_entries; i++)
             if (!strcmp(name, device_entries[i].name)) return device_entries[i].fn;
     if (!d->physical->adapted && d->physical->strip_dyn_index_caps && !strcmp(name, "vkCreateShaderModule"))
-        return (PFN_vkVoidFunction)maleoon_CreateShaderModule;
+        return (PFN_vkVoidFunction)CreateShaderModule;
     return d->physical->adapted ? driver_fn(d, name) : d->gdpa(dev, name);
 }
 
@@ -2847,10 +2836,9 @@ static int instance_has_adapted(Instance* in) {
             for (uint32_t i = 0; i < count; i++) {
                 VkPhysicalDeviceProperties props;
                 in->GetPhysicalDeviceProperties(pds[i], &props);
-                if (adaptable_api(props.apiVersion)) {
-                    found = 1;
-                    break;
-                }
+                if (adaptable_api(props.apiVersion)) found = 1;
+                if (verified_maleoon_driver(&props))
+                    __atomic_store_n(&in->has_maleoon_caps, 1, __ATOMIC_RELEASE);
             }
             free(pds);
             probed = 1;
@@ -2880,6 +2868,9 @@ static PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance inst, const 
                     int adapted = instance_has_adapted(in);
                     if (adapted > 0) return device_entries[i].fn;
                     if (adapted < 0) return NULL;
+                    if (!strcmp(name, "vkCreateShaderModule") &&
+                        __atomic_load_n(&in->has_maleoon_caps, __ATOMIC_ACQUIRE))
+                        return (PFN_vkVoidFunction)CreateShaderModule;
                 }
                 break;
             }
