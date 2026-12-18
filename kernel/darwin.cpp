@@ -2,7 +2,6 @@
 
 #include "darwin.h"
 
-#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -10,7 +9,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <unistd.h>
 
 #include "path.h"
@@ -561,75 +559,6 @@ Owner default_owner(const char* host_path, int fd) {
   return {0, 0};
 }
 
-static bool same_owner(Owner a, Owner b) { return a.uid == b.uid && a.gid == b.gid; }
-
-namespace {
-// The two names a moved tree's entry has, before and after; heap-held: a rename can be on
-// the trap stack, which clonefile's recursion (bsd_fs.cpp clone_tree) already uses most of.
-struct MovedNames {
-  char from[path::kMax], to[path::kMax];
-};
-
-// Records on `from`, without a record, the owner its place gives it where `to`'s place would
-// give another; then the same for what a folder holds.
-int keep_entry_owner(MovedNames& names, int depth) {
-  struct ::stat st;
-  if (lstat(names.from, &st) != 0) return err(errno);
-  // Linux keeps no user xattrs on anything else: a link or a socket reports its place's owner.
-  if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
-  uint32_t own[2];
-  if (lgetxattr(names.from, kOwnerAttr, own, sizeof own) != sizeof own) {
-    // The owner it reports now (apply_guest_mode): the immutable trees' is root:wheel.
-    const Owner here = is_immutable_system_path(names.from) ? Owner{0, 0} : default_owner(names.from);
-    if (!same_owner(here, default_owner(names.to))) {
-      own[0] = here.uid;
-      own[1] = here.gid;
-      if (lsetxattr(names.from, kOwnerAttr, own, sizeof own, 0) != 0 && errno != ENOTSUP &&
-          errno != EOPNOTSUPP)
-        return err(errno);
-    }
-  }
-  if (!S_ISDIR(st.st_mode)) return 0;
-  if (depth > 64) return ELOOP_;
-  DIR* dir = opendir(names.from);
-  if (!dir) return err(errno);
-  const size_t flen = strlen(names.from), tlen = strlen(names.to);
-  int e = 0;
-  while (dirent* de = readdir(dir)) {
-    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-    const size_t n = strlen(de->d_name) + 1;
-    if (flen + 1 + n > path::kMax || tlen + 1 + n > path::kMax) { e = ENAMETOOLONG_; break; }
-    names.from[flen] = names.to[tlen] = '/';
-    memcpy(names.from + flen + 1, de->d_name, n);
-    memcpy(names.to + tlen + 1, de->d_name, n);
-    e = keep_entry_owner(names, depth + 1);
-    names.from[flen] = names.to[tlen] = 0;
-    if (e) break;
-  }
-  closedir(dir);
-  return e;
-}
-}  // namespace
-
-int keep_owner_across(const char* from, const char* to) {
-  const size_t flen = strlen(from), tlen = strlen(to);
-  if (flen + 3 > path::kMax || tlen + 3 > path::kMax) return 0;  // the rename refuses such names
-  auto names = std::make_unique<MovedNames>();
-  memcpy(names->from, from, flen + 1);
-  memcpy(names->to, to, tlen + 1);
-  // Most renames stay in one place: the entry's default and that of anything in it (probed
-  // with a name of its own: "/Users" itself is root's, what is in it a user's) are the same
-  // at both names, and nothing is looked up.
-  bool differs = !same_owner(default_owner(from), default_owner(to));
-  if (!differs) {
-    memcpy(names->from + flen, "/.", 3);
-    memcpy(names->to + tlen, "/.", 3);
-    differs = !same_owner(default_owner(names->from), default_owner(names->to));
-    names->from[flen] = names->to[tlen] = 0;
-  }
-  return differs ? keep_entry_owner(*names, 0) : 0;
-}
-
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
 // so a tree of the same names deeper down is no installed app's.
 static bool in_app_bundles(const char* host_path) {
@@ -669,10 +598,14 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
-  // Exactly the pair apply_guest_mode reports without a record goes unrecorded.
+  // Only a pair apply_guest_mode reports where nothing is recorded may go unrecorded, and on a
+  // Mac only root's. XNU keeps a file's owner across a rename, and darwin's files move out of
+  // the home (Finder, mv) to where the default is root's: they are recorded, as they were while
+  // the home defaulted to 501:501. On iOS mobile's are not: its apps' files stay in its home,
+  // and they are most of what is written.
   const Owner def = default_owner(host_path, fd);
   int r;
-  if (uid == def.uid && gid == def.gid) {
+  if (uid == def.uid && gid == def.gid && (uid == 0 || !g_macos_ssv)) {
     if (is_new) return 0;
     r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));

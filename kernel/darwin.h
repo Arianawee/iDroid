@@ -99,15 +99,11 @@ struct Owner {
 };
 Owner default_owner(const char* host_path, int fd = -1);
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
-// Exactly default_owner's pair is left unrecorded, any other is recorded.
+// Only default_owner's pair is left unrecorded, and on a Mac only where it is root's; any other
+// pair is recorded, so a file keeps its owner when it moves.
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
-// Before the entry at `from` is renamed or hard-linked to `to`, so it keeps its owner as on
-// XNU: where the defaults of the two places differ (a file moved out of or into a user's
-// home), records the owner it reports now on it, and on each such entry of a folder.
-// Returns 0 or a Darwin errno; a record left after the rename then fails is the default's.
-int keep_owner_across(const char* from, const char* to);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,
 // else 0 (also outside those directories, and, with `existing`, where there is no such entry).

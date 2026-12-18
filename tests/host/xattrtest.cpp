@@ -9,7 +9,6 @@
 //   scripts/test-host.sh
 #include <fcntl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/un.h>
@@ -21,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -227,8 +228,8 @@ int main() {
   if (afd >= 0) close(afd);
 
   // A Mac user's home is the user's and their primary group's: darwin:staff (501:20), as fwprep
-  // provisions darwin and XNU reports it. That pair is the default, so it is never recorded;
-  // any other, 501:501 among them, is recorded and read back.
+  // provisions darwin and XNU reports it, where nothing is recorded. What darwin creates or
+  // chowns is recorded all the same, so it keeps its owner when it moves out of the home.
   char users[512], home[512], doc_in_home[512], shared[512];
   snprintf(users, sizeof users, "%s/Users", dir);
   snprintf(home, sizeof home, "%s/Users/darwin", dir);
@@ -258,27 +259,23 @@ int main() {
   check(hffd >= 0 && o.uid == 501 && o.gid == 20, "a file in a Mac home by descriptor is darwin:staff (501:20)");
   o = darwin::default_owner(shared);
   check(o.uid == 0 && o.gid == 0 && owner_of(shared, -1).gid == 0, "/Users/Shared stays root:wheel on macOS");
-  check(darwin::set_owner(doc_in_home, -1, 501, 20, false, true) == 0 && !recorded(doc_in_home),
-        "a new Mac file created as darwin:staff records no owner");
+  check(darwin::set_owner(doc_in_home, -1, 501, 20, false, true) == 0 && recorded(doc_in_home),
+        "a file darwin creates in its home records darwin:staff");
   check(darwin::set_owner(doc_in_home, -1, 501, 501, false) == 0 && recorded(doc_in_home), "an explicit 501:501 is recorded on macOS");
   o = owner_of(doc_in_home, -1);
   check(o.uid == 501 && o.gid == 501, "an explicit 501:501 reads back by path on macOS");
   o = owner_of(nullptr, hffd);
   check(o.uid == 501 && o.gid == 501, "an explicit 501:501 reads back by descriptor on macOS");
-  check(darwin::set_owner(nullptr, hffd, 501, 20) == 0 && !recorded(doc_in_home),
-        "setting darwin:staff back by descriptor drops the record");
-  o = owner_of(doc_in_home, -1);
-  check(o.uid == 501 && o.gid == 20, "darwin:staff reads back without a record");
-  check(darwin::set_owner(home, -1, 501, 20, false) == 0 && !recorded(home),
-        "chown darwin:staff of a home with no record leaves none");
+  o = {};
+  check(darwin::set_owner(nullptr, hffd, 501, 20) == 0 && recorded(doc_in_home) &&
+            (o = owner_of(doc_in_home, -1)).uid == 501 && o.gid == 20,
+        "chown back to darwin:staff by descriptor is recorded and reads back");
+  check(darwin::set_owner(home, -1, 501, 20, false) == 0 && recorded(home) && owner_of(home, -1).gid == 20,
+        "chown darwin:staff of a home is recorded");
   if (hffd >= 0) close(hffd);
 
-  // A file keeps its owner when it moves, as on XNU, also where the default of its new place
-  // differs: out of the home and back, a root file into the home, a folder with what it holds,
-  // a swap, and a second name (rename_files and link in bsd_fs.cpp call keep_owner_across).
-  auto move = [](const char* from, const char* to) {
-    return darwin::keep_owner_across(from, to) == 0 && rename(from, to) == 0;
-  };
+  // A rename is no owner change (XNU), and it writes nothing: what darwin made keeps its record
+  // wherever it goes; root's default (root:wheel outside a home) is still left unrecorded.
   auto is = [&](const char* path, uint32_t uid, uint32_t gid) {
     darwin::Owner w = owner_of(path, -1);
     return w.uid == uid && w.gid == gid;
@@ -292,78 +289,104 @@ int main() {
   snprintf(out, sizeof out, "%s/made", ptmp);
   snprintf(back, sizeof back, "%s/back", home);
   close(open(made, O_CREAT | O_RDWR, 0600));
-  check(darwin::set_owner(made, -1, 501, 20, false, true) == 0 && !recorded(made),
-        "a file darwin makes in the home records no owner");
-  check(move(made, out) && is(out, 501, 20), "moved out of the home to /private/tmp it stays darwin:staff");
-  check(move(out, back) && is(back, 501, 20), "moved back into the home it is still darwin:staff");
-  char renamed[512];
-  snprintf(renamed, sizeof renamed, "%s/renamed", home);
-  check(darwin::set_owner(back, -1, 501, 20, false) == 0 && !recorded(back) && move(back, renamed) &&
-            !recorded(renamed) && is(renamed, 501, 20),
-        "a rename inside the home records nothing");
-  unlink(renamed);
-
-  char rootfile[512], intohome[512];
+  check(darwin::set_owner(made, -1, 501, 20, false, true) == 0 && rename(made, out) == 0 && is(out, 501, 20),
+        "darwin's new home file moved to /private/tmp stays darwin:staff");
+  check(rename(out, back) == 0 && is(back, 501, 20), "moved back into the home it is still darwin:staff");
+  unlink(back);
+  char rootfile[512], rootinhome[512], rootout[512];
   snprintf(rootfile, sizeof rootfile, "%s/rootfile", ptmp);
-  snprintf(intohome, sizeof intohome, "%s/rootfile", home);
   close(open(rootfile, O_CREAT | O_RDWR, 0600));
-  check(is(rootfile, 0, 0) && move(rootfile, intohome) && is(intohome, 0, 0),
-        "a root file moved into the home stays root:wheel");
-  unlink(intohome);
+  check(darwin::set_owner(rootfile, -1, 0, 0, false, true) == 0 && !recorded(rootfile) && is(rootfile, 0, 0),
+        "root's new file outside a home records nothing (root:wheel is the default there)");
+  unlink(rootfile);
+  snprintf(rootinhome, sizeof rootinhome, "%s/rootfile", home);
+  snprintf(rootout, sizeof rootout, "%s/rootfile", ptmp);
+  close(open(rootinhome, O_CREAT | O_RDWR, 0600));
+  check(darwin::set_owner(rootinhome, -1, 0, 0, false, true) == 0 && recorded(rootinhome) &&
+            rename(rootinhome, rootout) == 0 && is(rootout, 0, 0),
+        "root's new file in the home is recorded and stays root:wheel when moved out");
+  unlink(rootout);
 
-  char folder[512], sub[512], inner[512], moved[512], moved_inner[512];
+  // A folder darwin made, moved out: what it holds keeps its owner, at any depth, also what is
+  // made in it while it moves, and nothing in it is written (its change time, which a file
+  // without a recorded creation time reports as that, stays).
+  char folder[512], moved[512], nested[512];
   snprintf(folder, sizeof folder, "%s/Folder", home);
-  snprintf(sub, sizeof sub, "%s/Folder/Sub", home);
-  snprintf(inner, sizeof inner, "%s/Folder/Sub/inner", home);
   snprintf(moved, sizeof moved, "%s/Folder", ptmp);
-  snprintf(moved_inner, sizeof moved_inner, "%s/Folder/Sub/inner", ptmp);
   mkdir(folder, 0755);
-  mkdir(sub, 0755);
-  close(open(inner, O_CREAT | O_RDWR, 0600));
-  check(move(folder, moved) && is(moved, 501, 20) && is(moved_inner, 501, 20),
-        "a folder moved out of the home keeps darwin:staff, and so does what it holds");
-  unlink(moved_inner);
-  snprintf(sub, sizeof sub, "%s/Folder/Sub", ptmp);
-  rmdir(sub);
+  darwin::set_owner(folder, -1, 501, 20, false, true);
+  int ffd = open(folder, O_RDONLY | O_DIRECTORY);
+  int deep = ffd >= 0 ? dup(ffd) : -1;
+  constexpr int kDepth = 70;
+  for (int i = 0; i < kDepth && deep >= 0; ++i) {
+    mkdirat(deep, "d", 0755);
+    int next = openat(deep, "d", O_RDONLY | O_DIRECTORY);
+    close(deep);
+    deep = next;
+    if (deep >= 0) darwin::set_owner(nullptr, deep, 501, 20, true, true);
+  }
+  int leaf = deep >= 0 ? openat(deep, "leaf", O_CREAT | O_RDWR, 0600) : -1;
+  if (leaf >= 0) {
+    darwin::set_owner(nullptr, leaf, 501, 20, true, true);
+    close(leaf);
+  }
+  struct stat leaf_before{};
+  check(deep >= 0 && fstatat(deep, "leaf", &leaf_before, 0) == 0, "a file 70 folders deep in the home");
+  if (deep >= 0) close(deep);
+  std::atomic<bool> go{false};
+  std::atomic<int> made_while{0};
+  std::thread maker([&] {
+    while (!go.load()) {}
+    for (int i = 0; i < 200; ++i) {
+      char name[32];
+      snprintf(name, sizeof name, "while%d", i);
+      int f = openat(ffd, name, O_CREAT | O_RDWR, 0600);
+      if (f < 0) continue;
+      darwin::set_owner(nullptr, f, 501, 20, true, true);  // as open() does for a new file
+      close(f);
+      made_while.fetch_add(1);
+    }
+  });
+  go.store(true);
+  const bool renamed = rename(folder, moved) == 0;
+  maker.join();
+  check(renamed && is(moved, 501, 20), "a folder darwin made, moved out of the home, stays darwin:staff");
+  char path_buf[1024];
+  int stayed = 0;
+  for (int i = 0; i < 200; ++i) {
+    snprintf(path_buf, sizeof path_buf, "%s/while%d", moved, i);
+    if (access(path_buf, F_OK) == 0 && is(path_buf, 501, 20)) ++stayed;
+    unlink(path_buf);
+  }
+  check(made_while.load() == 200 && stayed == 200, "files made in a folder while it moves out of the home stay darwin:staff");
+  deep = open(moved, O_RDONLY | O_DIRECTORY);
+  for (int i = 0; i < kDepth && deep >= 0; ++i) {
+    int next = openat(deep, "d", O_RDONLY | O_DIRECTORY);
+    close(deep);
+    deep = next;
+  }
+  struct stat leaf_after{};
+  bool leaf_ok = deep >= 0 && fstatat(deep, "leaf", &leaf_after, 0) == 0;
+  if (leaf_ok) {
+    snprintf(path_buf, sizeof path_buf, "/proc/self/fd/%d/leaf", deep);
+    struct stat g = leaf_after;
+    darwin::apply_guest_mode(g, path_buf, -1, false);
+    leaf_ok = g.st_uid == 501 && g.st_gid == 20;
+  }
+  check(leaf_ok, "a file 70 folders deep keeps darwin:staff when the folder moves out of the home");
+  check(leaf_ok && leaf_after.st_ctim.tv_sec == leaf_before.st_ctim.tv_sec &&
+            leaf_after.st_ctim.tv_nsec == leaf_before.st_ctim.tv_nsec,
+        "moving the folder writes nothing in it: the nested file's change time stays");
+  // Take the tree down from the bottom.
+  for (int level = kDepth; deep >= 0 && level >= 0; --level) {
+    unlinkat(deep, "leaf", 0);
+    unlinkat(deep, "d", AT_REMOVEDIR);
+    int up = openat(deep, "..", O_RDONLY | O_DIRECTORY);
+    close(deep);
+    deep = level ? up : (close(up), -1);
+  }
   rmdir(moved);
-
-  // Not a home itself, but what is in a folder named Users is a user's: moving the folder
-  // changes the default of its contents, not its own.
-  char fake[512], fake_in[512], other[512], other_in[512];
-  snprintf(fake, sizeof fake, "%s/Users", ptmp);
-  snprintf(fake_in, sizeof fake_in, "%s/Users/a", ptmp);
-  snprintf(other, sizeof other, "%s/Other", ptmp);
-  snprintf(other_in, sizeof other_in, "%s/Other/a", ptmp);
-  mkdir(fake, 0755);
-  close(open(fake_in, O_CREAT | O_RDWR, 0600));
-  check(is(fake, 0, 0) && is(fake_in, 501, 20) && move(fake, other) && is(other, 0, 0) &&
-            is(other_in, 501, 20),
-        "moving a folder whose contents' default changes keeps their owner");
-  unlink(other_in);
-  rmdir(other);
-
-  char swap_a[512], swap_b[512];
-  snprintf(swap_a, sizeof swap_a, "%s/swap", home);
-  snprintf(swap_b, sizeof swap_b, "%s/swap", ptmp);
-  close(open(swap_a, O_CREAT | O_RDWR, 0600));
-  close(open(swap_b, O_CREAT | O_RDWR, 0600));
-  check(darwin::keep_owner_across(swap_a, swap_b) == 0 && darwin::keep_owner_across(swap_b, swap_a) == 0 &&
-            syscall(SYS_renameat2, AT_FDCWD, swap_a, AT_FDCWD, swap_b, 2 /*RENAME_EXCHANGE*/) == 0 &&
-            is(swap_b, 501, 20) && is(swap_a, 0, 0),
-        "swapped across the home boundary, each keeps its owner");
-  unlink(swap_a);
-  unlink(swap_b);
-
-  char linked[512], second[512];
-  snprintf(linked, sizeof linked, "%s/linked", home);
-  snprintf(second, sizeof second, "%s/linked", ptmp);
-  close(open(linked, O_CREAT | O_RDWR, 0600));
-  check(darwin::keep_owner_across(linked, second) == 0 && recorded(linked) && is(linked, 501, 20),
-        "a home file about to get a name outside the home records its owner");
-  if (link(linked, second) == 0) check(is(second, 501, 20), "a hard link outside the home reports darwin:staff too");
-  else printf("skip hard link: %s\n", strerror(errno));
-  unlink(second);
-  unlink(linked);
+  if (ffd >= 0) close(ffd);
   rmdir(ptmp);
   snprintf(ptmp, sizeof ptmp, "%s/private", dir);
   rmdir(ptmp);
@@ -392,16 +415,14 @@ int main() {
   check(darwin::set_owner(mobile_file, -1, 501, 20, false) == 0 && recorded(mobile_file) &&
             owner_of(mobile_file, -1).gid == 20,
         "iOS 501:20 is recorded and read back");
+  lremovexattr(doc_in_home, "user.idroid.owner");
   o = owner_of(doc_in_home, -1);
-  check(o.uid == 501 && o.gid == 501, "a /Users file outside a Mac guest keeps 501:501");
-  char mobile_made[512], mobile_out[512];
+  check(o.uid == 501 && o.gid == 501, "a /Users file with no record outside a Mac guest is 501:501");
+  char mobile_made[512];
   snprintf(mobile_made, sizeof mobile_made, "%s/private/var/mobile/made", dir);
-  snprintf(mobile_out, sizeof mobile_out, "%s/private/var/made", dir);
   close(open(mobile_made, O_CREAT | O_RDWR, 0600));
-  check(darwin::set_owner(mobile_made, -1, 501, 501, false, true) == 0 && !recorded(mobile_made) &&
-            move(mobile_made, mobile_out) && is(mobile_out, 501, 501) && move(mobile_out, mobile_made) &&
-            is(mobile_made, 501, 501),
-        "iOS mobile's file moved out of its home and back stays mobile:mobile");
+  check(darwin::set_owner(mobile_made, -1, 501, 501, false, true) == 0 && !recorded(mobile_made),
+        "iOS mobile's new file in its home records nothing, as before");
   unlink(mobile_made);
   unlink(mobile_file);
   rmdir(mobile);

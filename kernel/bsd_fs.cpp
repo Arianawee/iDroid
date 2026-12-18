@@ -996,11 +996,6 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
     return host(flags ? syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, flags) : rename(from, to));
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
-  // A file keeps its owner when it moves, also out of or into a home (darwin.h).
-  if (int e = d::keep_owner_across(from, to)) return Sys::fail(e);
-  if (swap) {
-    if (int e = d::keep_owner_across(to, from)) return Sys::fail(e);
-  }
   if (!d::g_macos_ssv) return perform();
   // A second save to the same name must pin the new target, not the
   // previous one. The inode locks alone cannot serialize that lookup.
@@ -2324,8 +2319,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp2);
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
-      // Both names are the one file's, so it reports the same owner by either (darwin.h).
-      if ((e = d::keep_owner_across(hp, hp2))) { *out = Sys::fail(e); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
         e = path::link_fallback(hp, hp2, errno);
