@@ -21,10 +21,10 @@ Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
  3 files changed, 183 insertions(+), 8 deletions(-)
 
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff1ae60e8f 100644
+index c3124a0c06d585cb8001e2c931ad16b9345b988c..b51db46ebe4c526a34efcd4d6b2d527c779309bc 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -1779,6 +1779,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -1788,6 +1788,8 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  // RgfxCmdBuffer
  // =============================================================================
  
@@ -33,7 +33,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  // The delivery entries the reader's handlers call (defined below); declared here so the
  // lambdas in `commit` see their signatures.
  @interface RgfxCmdBuffer () <RgfxTurnBuffer>
-@@ -1793,6 +1795,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+@@ -1802,6 +1804,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
  - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)reached;
  - (void)rgfxWaitSubmittedInKext;
  - (void)rgfxFailUnposted:(NSInteger)code;
@@ -41,7 +41,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  - (void)rgfxLetRegionWorkGo;
  - (void)rgfxTakeStopped;
  @end
-@@ -1952,6 +1955,7 @@ enum RgfxStage : unsigned {
+@@ -1961,6 +1964,7 @@ enum RgfxStage : unsigned {
  	std::atomic<CFTimeInterval> _gpuStart;
  	std::atomic<CFTimeInterval> _gpuEnd;
  	NSError *_cbError;
@@ -49,7 +49,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  	// The handlers, added until the commit, which `_handlersLock` orders them against: once
  	// committed, the lists are only read, by the thread that delivers.
  	std::mutex _handlersLock;
-@@ -2114,6 +2118,7 @@ enum RgfxStage : unsigned {
+@@ -2123,6 +2127,7 @@ enum RgfxStage : unsigned {
  		cb->_retained = retained;
  		cb->_ring = ring;
  		cb->_status.store(MTLCommandBufferStatusNotEnqueued);
@@ -57,7 +57,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  		cb->_completedHandlers = [NSMutableArray array];
  		cb->_scheduledHandlers = [NSMutableArray array];
  		cb->_completedWaiters = [NSMutableArray array];
-@@ -2570,6 +2575,20 @@ enum RgfxStage : unsigned {
+@@ -2579,6 +2584,20 @@ enum RgfxStage : unsigned {
  {
  	[self rgfxNoteStage:kRgfxStageSubmitToKernel];
  	RgfxCommandQueue *queue = _queue;
@@ -78,7 +78,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  	// The device stopped (its queue's reader was stopped, RgfxReplyReader::stop): nothing goes on
  	// the ring, which may be gone from the process with the context's window, and nothing of its
  	// surfaces is named. It fails here, as a buffer behind a create the stopped device never took
-@@ -2810,6 +2829,8 @@ enum RgfxStage : unsigned {
+@@ -2820,6 +2839,8 @@ enum RgfxStage : unsigned {
  // would be done with goes back here, and its handlers run off the committing thread.
  - (void)rgfxFailUnposted:(NSInteger)code
  {
@@ -87,7 +87,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  	RgfxCbComplete failed = {};
  	failed.header.type = RGFX_EVT_CB_COMPLETE;
  	failed.cb_obj_id = [self rgfxObjId];
-@@ -3605,16 +3626,21 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+@@ -3615,16 +3636,21 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
  		return;
  	RgfxCommandQueue *queue = _queue;
  	[queue rgfxNotePresents];
@@ -111,7 +111,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  	}];
  }
  
-@@ -3662,6 +3688,11 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+@@ -3672,6 +3698,11 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
  		return MTLCommandBufferStatusScheduled;
  	return status;
  }
@@ -123,7 +123,7 @@ index 0eea6d73a4af2982ccd0324fc30cb350288725a8..9df0afb09009b1a4697a33af70e564ff
  - (NSError *)error
  {
  	return _cbError;
-@@ -4528,13 +4559,15 @@ RGFX_LOG_UNRECOGNIZED
+@@ -4538,13 +4569,15 @@ RGFX_LOG_UNRECOGNIZED
  	_enc->renderSetDepthStencilState(rgfxNamed(_enc, depthStencilState));
  }
  // cameracaptured sends this SPI on iOS (#2825). The Vulkan host accepts the
@@ -156,7 +156,7 @@ index 735ade61e1a548e971b398a0e1b423dd4df9fcad..a2bdf243449df6fde609a16b09e8e052
  useResidencySets:count: partial %x86-residency
  useResourceGroup:usage:stages: absent %spi-neither
 diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
-index 15a7d03fa04495b90648e81a4d55bf9abea5a97a..72fdac872fc03a7369f27cf5a67148bde65b0fba 100644
+index 663ee6af94e4d9745b42bf5069e47a0775353554..86ad08f813be7afc1c41b2a3d0667f009d2b3040 100644
 --- a/guest/bundle/tests/shell_tests.mm
 +++ b/guest/bundle/tests/shell_tests.mm
 @@ -12239,8 +12239,6 @@ void test_command_graph()
@@ -313,7 +313,7 @@ index 15a7d03fa04495b90648e81a4d55bf9abea5a97a..72fdac872fc03a7369f27cf5a67148bd
  // A command buffer's event ops go in its stream between its encoders, in order, each naming
  // its event and value, an event and a shared event alike; one naming an event no device of
  // ours made is not carried.
-@@ -25880,6 +26016,11 @@ void test_separate_depth_stencil_transfers()
+@@ -25930,6 +26066,11 @@ void test_separate_depth_stencil_transfers()
  int main(int argc, char **argv)
  {
  	g_self = argv[0];
@@ -325,7 +325,7 @@ index 15a7d03fa04495b90648e81a4d55bf9abea5a97a..72fdac872fc03a7369f27cf5a67148bd
  	if (argc == 3 && std::strcmp(argv[1], "--dies") == 0)
  		return dies_case(argv[2]);
  	if (argc == 2 && std::strcmp(argv[1], "--log-line") == 0) {
-@@ -26022,6 +26163,7 @@ int main(int argc, char **argv)
+@@ -26072,6 +26213,7 @@ int main(int argc, char **argv)
  		test_library_members_as_metal();
  		test_library_type_and_install_name();
  		test_command_graph();
