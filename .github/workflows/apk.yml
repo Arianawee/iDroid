@@ -83,15 +83,34 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    # fork 可用：GitHub 托管的最新 macOS 镜像（原为 tiann 侧自定义标签 xcode-27）
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+          # fork 适配：自动挑选装了 iOS 27 SDK 的 Xcode（优先 27.2 / Xcode_27.x），
+          # 而不是写死 /Applications/Xcode_27.2.app（原为 tiann 侧 xcode-27 runner 的路径）。
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          DEV=""
+          for p in /Applications/Xcode_27.2.app /Applications/Xcode-27.2.app \
+                   /Applications/Xcode_27*.app /Applications/Xcode-27*.app \
+                   /Applications/Xcode*.app; do
+            [ -d "$p/Contents/Developer" ] || continue
+            s=$(DEVELOPER_DIR="$p/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)
+            v=$(DEVELOPER_DIR="$p/Contents/Developer" xcodebuild -version 2>/dev/null | awk '/^Xcode/{print $2}' || true)
+            echo "found $p xcode=$v iphoneos_sdk=$s"
+            case "$s" in 27.*) DEV="$p/Contents/Developer"; break;; esac
+          done
+          if [ -z "$DEV" ]; then
+            last=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$last" ] && DEV="$last/Contents/Developer"
+          fi
+          [ -n "$DEV" ] || { echo "::error::no Xcode installed on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEV" xcodebuild -version
+          DEVELOPER_DIR="$DEV" xcrun --sdk iphoneos --show-sdk-version
 
       # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
       # themselves as well, so that a change to guest/ does not build them again.
